@@ -1,0 +1,21 @@
+# data and run outputs (re-creatable; see README)
+data/
+output/
+# Python
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# C++ builds
+build/
+build-linux/
+fpga/hls/tb
+# AMD tool projects and generated overlays
+fpga/hls/quote_engine_prj/
+fpga/vivado/kv260_qe/
+fpga/vivado/overlay/
+*.jou
+*.log
+# local
+.DS_Store
+.claude/settings.local.json
