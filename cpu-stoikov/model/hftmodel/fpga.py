@@ -110,6 +110,9 @@ def export_vectors(day: LobsterDay, res: BacktestResult, ip: np.ndarray, lut: np
     with open(os.path.join(out_dir, "stream_out.hex"), "w") as f:
         f.writelines(_hexline(w) + "\n" for w in pout)
     n_cfg = len(pin) - len(rows)
+    # the model parameters alone (PARAM + LUT packets): what a contestant loads at start-up
+    with open(os.path.join(out_dir, "params.hex"), "w") as f:
+        f.writelines(_hexline(w) + "\n" for w in pin[:n_cfg])
     with open(os.path.join(out_dir, "vectors.csv"), "w") as fc:
         fc.write("ts_ns,bid_tick,ask_tick,bid_qty,ask_qty,inv_lots,out_bid,out_ask\n")
         for k in range(len(rows)):

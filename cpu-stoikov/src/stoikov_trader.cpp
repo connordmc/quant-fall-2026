@@ -41,7 +41,7 @@ void on_signal(int) { g_stop = 1; }
 struct SideState { uint32_t coid = 0, px = 0, left = 0; bool live = false; };
 
 struct Config {
-    std::string name = "cpu-stoikov", host = "127.0.0.1", params = "../output/fpga_vectors/stream_in.hex";
+    std::string name = "cpu-stoikov", host = "127.0.0.1", params = "params/INTC_2012-06-21.hex";
     uint16_t port = 9000;
     uint64_t delay_ns = 0;
     uint32_t qty = 100, timing_every = 1;

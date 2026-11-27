@@ -7,7 +7,7 @@
 #   B_DELAY_NS=20000 DUR=60 ./scripts/race_local.sh
 #
 #   MSG      LOBSTER message file (default INTC, the stock the model was calibrated on)
-#   PARAMS   model parameters (stream_in.hex from model/scripts/export_fpga_vectors.py)
+#   PARAMS   model parameters (default: the committed params/INTC_2012-06-21.hex)
 #   DUR SPEED START    replay window: seconds, x real time, HH:MM:SS
 #   SNIPE_MS stale-quote race interval in ms (0 = off)      UI_PORT  scoreboard port (empty = off)
 #   OUT      output folder: summary.json, stats.jsonl, timing.csv, logs
@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(cd .. && pwd)
 MSG=${MSG:-$ROOT/data/lobster/INTC_2012-06-21_34200000_57600000_message_10.csv}
-PARAMS=${PARAMS:-$ROOT/output/fpga_vectors/stream_in.hex}
+PARAMS=${PARAMS:-$PWD/params/INTC_2012-06-21.hex}
 DUR=${DUR:-30}; SPEED=${SPEED:-10}; START=${START:-10:00:00}; SNIPE_MS=${SNIPE_MS:-50}; UI_PORT=${UI_PORT-8080}
 A_NAME=${A_NAME:-cpu-stoikov}; B_NAME=${B_NAME:-fpga-standin}
 A_DELAY_NS=${A_DELAY_NS:-0}; B_DELAY_NS=${B_DELAY_NS:-0}
@@ -23,7 +23,7 @@ OUT=${OUT:-$ROOT/output/race_local}
 mkdir -p "$OUT"
 make -s -C ../matching-engine
 make -s
-[ -f "$PARAMS" ] || { echo "missing $PARAMS: run model/scripts/export_fpga_vectors.py first"; exit 1; }
+[ -f "$PARAMS" ] || { echo "missing $PARAMS"; exit 1; }
 
 (cd ../matching-engine && ./build/exchange run --messages "$MSG" --start "$START" --duration "$DUR" --speed "$SPEED" --wait 2 \
     --stats "$OUT/stats.jsonl" --summary "$OUT/summary.json" --timing-log "$OUT/timing.csv" \

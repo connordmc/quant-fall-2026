@@ -26,6 +26,8 @@ bid  = floor(r − half),  ask = ceil(r + half),  post-only clamped,  no quote p
 | `include/stoikov.hpp` | loads the parameters from `stream_in.hex`; inventory-in-lots rule (shared with the FPGA board contestant) |
 | `tests/test_parity.cpp` | bit-exact check against the golden model + bulk-timed compute cost |
 | `scripts/race_local.sh` | exchange + two of these contestants on one machine, scoreboard on :8080 |
+| `scripts/contestant.sh` | one contestant pointed at an exchange on any machine (`EXCHANGE=ip:port NAME=...`) |
+| `params/INTC_2012-06-21.hex` | committed model parameters (PARAM + LUT packets), the default for every contestant; regenerate with `model/scripts/export_fpga_vectors.py` (writes `output/fpga_vectors/params.hex`) |
 | `model/` | the Python model copied from `hft-model`: `hftmodel/` package, `scripts/export_fpga_vectors.py`, `scripts/run_backtest.py`, tests |
 
 Shared code is used in place, not copied: the protocol and socket helpers from `../matching-engine/include`, the
@@ -36,7 +38,7 @@ quote datapath from `../fpga/hls`.
 ```bash
 make                       # build/stoikov_trader, build/test_parity
 make check                 # 0 mismatches expected; prints the CPU's compute ns/update
-./build/stoikov_trader --name cpu --exchange <exchange-ip>:9000 --params ../output/fpga_vectors/stream_in.hex
+./build/stoikov_trader --name cpu --exchange <exchange-ip>:9000     # default --params params/INTC_2012-06-21.hex
 make linux                 # Linux build in Docker
 ```
 
