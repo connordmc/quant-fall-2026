@@ -4,6 +4,11 @@ Owner: Connor. Board: Kria KV260 (XCK26 SoC: ARM cores = "PS", FPGA fabric = "PL
 The design (HLS engine, Vivado Tcl, PYNQ script) is copied into this folder from `hft-model/fpga` and is the source of truth now.
 `hls/quote_engine.cpp` is also compiled into the CPU contestant (`../cpu-stoikov`), so any change here changes both sides.
 
+> **Status 2026-11-28.** Written and checked without the board: the cycle counter (`probe/`, passes in Verilator), the board
+> contestant (`board/`, bit-exact through the C model), the block design and the build containers (`vivado/`, `docker/`).
+> The PS↔PL transport is an **AXI4-Stream FIFO driven by memory-mapped registers** (no DMA buffers or drivers); section 6 below
+> describes the DMA option it replaced. How to build and run everything: **[KV260_BUILD.md](KV260_BUILD.md)**.
+
 Goal: answer two questions with measured numbers:
 
 1. **How many clock cycles does the quote engine take per book update?** From the synthesis report, confirmed in hardware.

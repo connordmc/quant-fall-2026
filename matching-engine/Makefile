@@ -1,6 +1,7 @@
 # C++ exchange box + reference CPU contestant.
 #   make            build everything into build/
-#   make test       matching-engine unit tests
+#   make test       unit tests: book, judging, hold queues, wire protocol (golden bytes)
+#   make fixtures   regenerate tests/fixtures/messages.hex (only after an intended protocol change)
 #   make verify     replay a LOBSTER day with no contestants and compare against LOBSTER's own book
 #   make bench      matching-engine throughput / per-message latency
 #   make race       exchange + two CPU contestants (one handicapped) on localhost
@@ -20,12 +21,14 @@ B ?= build
 HDRS := $(wildcard include/*.hpp)
 MSG ?= ../data/lobster/INTC_2012-06-21_34200000_57600000_message_10.csv
 
-all: $(B)/exchange $(B)/trader $(B)/test_book $(B)/udp_pingpong
+TESTS := $(B)/test_book $(B)/test_judge $(B)/test_hold $(B)/test_proto
+
+all: $(B)/exchange $(B)/trader $(B)/udp_pingpong $(TESTS)
 
 $(B)/%: src/%.cpp $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
 
-$(B)/test_book: tests/test_book.cpp $(HDRS) | $(B)
+$(B)/test_%: tests/test_%.cpp tests/check.hpp $(HDRS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
 
 $(B)/udp_pingpong: tools/udp_pingpong.cpp $(HDRS) | $(B)
@@ -34,8 +37,15 @@ $(B)/udp_pingpong: tools/udp_pingpong.cpp $(HDRS) | $(B)
 $(B):
 	mkdir -p $(B)
 
-test: $(B)/test_book
+test: $(TESTS)
 	./$(B)/test_book
+	./$(B)/test_judge
+	./$(B)/test_hold
+	./$(B)/test_proto tests/fixtures/messages.hex
+
+fixtures: $(B)/test_proto
+	mkdir -p tests/fixtures
+	./$(B)/test_proto --write tests/fixtures/messages.hex
 
 verify: $(B)/exchange
 	./$(B)/exchange verify --messages $(MSG)
@@ -49,9 +59,9 @@ race: all
 # Linux build + tests inside Docker (verifies the Linux code paths from a Mac)
 LINUX_IMAGE ?= gcc:14
 linux:
-	docker run --rm --pull=never -v $(abspath ..):/w -w /w/exchange $(LINUX_IMAGE) make B=build-linux all test
+	docker run --rm --pull=never -v $(abspath ..):/w -w /w/matching-engine $(LINUX_IMAGE) make B=build-linux all test
 
 clean:
 	rm -rf build build-linux
 
-.PHONY: all test verify bench race clean
+.PHONY: all test fixtures verify bench race clean

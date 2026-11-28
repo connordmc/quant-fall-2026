@@ -17,7 +17,9 @@ where its time went (receive, compute, send), so the demo shows both who won and
 | [fpga/](fpga/) | HLS quote engine, Vivado block design, cycle counter, board contestant | [PLAN.md](fpga/PLAN.md), [README.md](fpga/README.md) |
 
 * **Two machines, two CPU contestants, live scoreboard:** [TWO_CPU_TEST.md](TWO_CPU_TEST.md)
-* **Unit tests and benchmarking plan:** [TEST_AND_BENCHMARK_PLAN.md](TEST_AND_BENCHMARK_PLAN.md)
+* **Unit tests and benchmarking plan:** [TEST_AND_BENCHMARK_PLAN.md](TEST_AND_BENCHMARK_PLAN.md). Run them: `make test`, `make check`, `make integration`
+* **Building for and running on the KV260:** [fpga/KV260_BUILD.md](fpga/KV260_BUILD.md)
+* **What's done and what's left:** [STATUS.md](STATUS.md)
 
 **Same model on both sides, by construction.** The CPU contestant compiles `fpga/hls/quote_engine.cpp`, the
 file the FPGA synthesizes. Both load the same parameters: `cpu-stoikov/params/INTC_2012-06-21.hex` (committed; identical to the config packets at the top of the

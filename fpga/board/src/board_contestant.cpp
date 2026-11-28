@@ -1,0 +1,172 @@
+// FPGA board contestant (KV260, runs on the ARM under Linux): the same contestant as cpu-stoikov, with the
+// quote computed by the quote engine in the fabric.
+//
+//   sudo ./board_contestant --engine pl --name fpga --exchange 10.0.0.1:9000 --params params.hex
+//   sudo ./board_contestant --engine pl --selftest vectors/        bring-up: bit-exact + timing + cycle counter
+//        ./board_contestant --engine model ...                     same packets through the HLS C model (any machine)
+//        ./board_contestant --engine sw ...                        quote_core on the ARM: the "software only" baseline
+//
+// Engines:
+//   pl     AXI4-Stream FIFO at --fifo-base (default 0xA0000000) -> quote_engine; cycle counter at
+//          --probe-base (default 0xA0010000; --no-probe to run without it). Needs root (/dev/mem) and the
+//          overlay loaded (fpga/board/load_overlay.py).
+//   model  the HLS C model (fpga/hls/quote_engine.cpp) behind the same packet code: tests everything but the
+//          hardware, on a laptop.
+//   sw     quote_core on this CPU (exactly what cpu-stoikov runs).
+// Everything else (socket loop, order management, stale-quote sniping, Timing reports) is
+// cpu-stoikov/include/contestant.hpp, shared with the CPU contestant.
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+
+#include "contestant.hpp"
+#include "pl_backend.hpp"
+#include "quote_engine.cpp"   // quote_core (sw engine) and the C model (model engine)
+
+namespace {
+
+volatile std::sig_atomic_t g_stop = 0;
+void on_signal(int) { g_stop = 1; }
+
+struct BoardConfig {
+    std::string engine = "pl", mem = "/dev/mem", selftest;
+    uint64_t fifo_base = 0xA0000000ull, probe_base = 0xA0010000ull;
+    bool probe = true;
+    size_t selftest_max = 0;     // 0 = all
+};
+
+template <class Backend>
+int race(const stoikov::ContestantConfig& c, Backend& be) {
+    using C = stoikov::Contestant<Backend>;
+    std::signal(SIGINT, [](int) { C::request_stop(); });
+    std::signal(SIGTERM, [](int) { C::request_stop(); });
+    stoikov::setup_process(c);
+    C t(c, be);
+    if (!t.login()) { std::fprintf(stderr, "%s: no answer from exchange\n", c.name.c_str()); return 1; }
+    t.run();
+    return 0;
+}
+
+// Streams golden vectors through the engine: every answer must match stream_out.hex bit for bit.
+template <class Transport>
+int selftest(const BoardConfig& bc, Transport& tr, board::Probe* probe) {
+    const std::string dir = bc.selftest;
+    board::PacketBackend<Transport> be(tr, probe);
+    be.configure(dir + "/stream_in.hex");                          // PARAM + LUT, as the FPGA vectors were made
+    std::ifstream fin(dir + "/stream_in.hex"), fout(dir + "/stream_out.hex");
+    if (!fin || !fout) { std::fprintf(stderr, "missing %s/stream_in.hex or stream_out.hex\n", dir.c_str()); return 2; }
+    std::string li, lo;
+    int32_t wi[8], wo[4];
+    size_t books = 0, bad = 0, pack_bad = 0;
+    util::Histogram rt;
+    while (std::getline(fin, li) && std::getline(fout, lo)) {
+        if (!stoikov::parse_hex_line(li, wi, 8) || !stoikov::parse_hex_line(lo, wo, 4)) continue;
+        if ((wi[0] & 0xFF) != QE_TYPE_BOOK) continue;
+        if (bc.selftest_max && books >= bc.selftest_max) break;
+        ++books;
+        uint32_t in[8], out[4] = {}, packed[8];
+        for (int k = 0; k < 8; ++k) in[k] = uint32_t(wi[k]);
+        // the race packs packets itself: it must produce exactly the vector's words
+        board::pack_book(uint32_t(wi[0]) >> 8, wi[1], wi[2], wi[3], wi[4], wi[5], packed);
+        for (int k = 0; k < 8; ++k) pack_bad += packed[k] != in[k];
+        const uint64_t t0 = util::now_ns();
+        const bool ok = tr.xfer(in, out);
+        rt.add(util::now_ns() - t0);
+        bool same = ok;
+        for (int k = 0; k < 4; ++k) same = same && out[k] == uint32_t(wo[k]);
+        if (!same && bad++ < 10)
+            std::printf("MISMATCH book %zu: in (%d,%d,%d,%d,inv %d) got (%d,%d) expected (%d,%d)%s\n", books, wi[1], wi[2], wi[3],
+                        wi[4], wi[5], int32_t(out[1]), int32_t(out[2]), wo[1], wo[2], ok ? "" : " [transport timeout]");
+    }
+    auto fs = [&](double p) { return util::fmt_ns(double(rt.percentile(p))); };
+    const std::string p50 = fs(50), p99 = fs(99), p999 = fs(99.9);
+    auto f = [&](double p) { return p == 50 ? p50.c_str() : p == 99 ? p99.c_str() : p999.c_str(); };
+    std::printf("%s: %zu book updates, %zu mismatches, %zu packing differences\n", tr.name(), books, bad, pack_bad);
+    std::printf("round trip (this CPU's clock, write packet -> answer read): p50 %s p99 %s p99.9 %s max %s\n", f(50), f(99), f(99.9),
+                util::fmt_ns(double(rt.max())).c_str());
+    if (probe) {
+        const uint32_t n = probe->count();
+        std::printf("cycle counter at %u kHz: %u BOOK packets, engine latency min %u max %u mean %.2f cycles (%.2f ns)\n",
+                    probe->clk_khz(), n, probe->min(), probe->max(), n ? double(probe->sum()) / n : 0.0,
+                    n ? double(probe->sum()) / n * 1e6 / probe->clk_khz() : 0.0);
+        std::printf("histogram (cycles: packets):");
+        for (int b = 0; b < board::Probe::HIST_BINS; ++b)
+            if (const uint32_t h = probe->hist(b)) std::printf(" %s%d: %u", b == board::Probe::HIST_BINS - 1 ? ">=" : "", b, h);
+        std::printf("\n");
+        // PS -> PL -> PS round trip in fabric cycles: counter read before and after one transfer, minus
+        // the cost of a counter read pair (measured back to back)
+        util::Histogram pair, trip;
+        uint32_t in[8], out[4];
+        board::pack_book(1, 2758, 2759, 1000, 1000, 0, in);
+        for (int k = 0; k < 10000; ++k) { const uint64_t a = probe->counter(); pair.add(probe->counter() - a); }
+        for (int k = 0; k < 10000; ++k) { const uint64_t a = probe->counter(); tr.xfer(in, out); trip.add(probe->counter() - a); }
+        const double cyc_ns = 1e6 / probe->clk_khz();
+        std::printf("PS->PL->PS in fabric cycles: p50 %llu (%.0f ns), p99 %llu; counter read pair p50 %llu cycles (subtract it)\n",
+                    (unsigned long long)trip.percentile(50), double(trip.percentile(50)) * cyc_ns,
+                    (unsigned long long)trip.percentile(99), (unsigned long long)pair.percentile(50));
+    }
+    return (bad || pack_bad) ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, on_signal);
+    stoikov::ContestantConfig c;
+    c.name = "fpga";
+    BoardConfig bc;
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto v = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); std::exit(2); } return argv[++i]; };
+        if (k == "--help" || k == "-h") {
+            std::printf("usage: board_contestant [--engine pl|model|sw] [--fifo-base ADDR] [--probe-base ADDR] [--no-probe]\n"
+                        "                        [--mem /dev/mem] [--selftest VECTOR_DIR [--selftest-max N]] [options]\n%s",
+                        stoikov::COMMON_USAGE);
+            return 0;
+        }
+        if (k == "--engine") bc.engine = v();
+        else if (k == "--fifo-base") bc.fifo_base = std::strtoull(v().c_str(), nullptr, 0);
+        else if (k == "--probe-base") bc.probe_base = std::strtoull(v().c_str(), nullptr, 0);
+        else if (k == "--no-probe") bc.probe = false;
+        else if (k == "--mem") bc.mem = v();
+        else if (k == "--selftest") bc.selftest = v();
+        else if (k == "--selftest-max") bc.selftest_max = std::strtoull(v().c_str(), nullptr, 10);
+        else if (!stoikov::parse_common(c, k, v)) { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
+    }
+    if (!c.qty) { std::fprintf(stderr, "--qty must be > 0\n"); return 2; }
+    try {
+        if (bc.engine == "sw") {
+            if (!bc.selftest.empty()) { std::fprintf(stderr, "--selftest is for --engine pl or model (sw: make -C cpu-stoikov check)\n"); return 2; }
+            stoikov::CpuBackend be(stoikov::load_model(c.params));
+            return race(c, be);
+        }
+        if (bc.engine == "model") {
+            board::HlsModelTransport tr;
+            if (!bc.selftest.empty()) return selftest(bc, tr, nullptr);
+            board::PacketBackend<board::HlsModelTransport> be(tr, nullptr);
+            be.configure(c.params);
+            return race(c, be);
+        }
+        if (bc.engine == "pl") {
+            board::AxisFifoTransport tr(bc.fifo_base, bc.mem);
+            std::unique_ptr<board::Probe> probe;
+            if (bc.probe) probe = std::make_unique<board::Probe>(bc.probe_base, bc.mem);
+            if (!bc.selftest.empty()) return selftest(bc, tr, probe.get());
+            board::PacketBackend<board::AxisFifoTransport> be(tr, probe.get());
+            be.configure(c.params);
+            std::printf("%s: model loaded into the fabric%s\n", c.name.c_str(),
+                        probe ? (", cycle counter at " + std::to_string(probe->clk_khz()) + " kHz").c_str() : "");
+            const int rc = race(c, be);
+            if (be.errors()) std::printf("%s: %llu quote engine errors (no quote sent for those updates)\n", c.name.c_str(),
+                                         (unsigned long long)be.errors());
+            return rc;
+        }
+        std::fprintf(stderr, "unknown --engine %s (pl, model, sw)\n", bc.engine.c_str());
+        return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "board_contestant: %s\n", e.what());
+        return 1;
+    }
+}

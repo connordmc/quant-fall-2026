@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs the AMD tool steps for the KV260 in the kv260-vivado container, with the tools mounted from the host.
+#
+#   fpga/docker/run_vivado.sh hls          Vitis HLS: csim + csynth + IP export  -> fpga/reports/csynth/
+#   fpga/docker/run_vivado.sh cosim        C/RTL co-simulation on output/fpga_vectors_2k -> fpga/reports/cosim/
+#   fpga/docker/run_vivado.sh probe        cycle-counter testbench in xsim
+#   fpga/docker/run_vivado.sh bitstream    block design + implementation -> fpga/vivado/overlay/, fpga/reports/impl/
+#   fpga/docker/run_vivado.sh all          hls, probe, bitstream
+#   fpga/docker/run_vivado.sh shell        interactive shell with the tools on PATH
+#
+#   XILINX=/tools/Xilinx   where the tools are installed on the host     VER=2023.2
+#   NO_DOCKER=1            run directly on the host (tools installed there, no container)
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+XILINX=${XILINX:-/tools/Xilinx}; VER=${VER:-2023.2}; IMAGE=${IMAGE:-kv260-vivado}
+STEP=${1:-all}
+
+SETTINGS="source $XILINX/Vivado/$VER/settings64.sh && source $XILINX/Vitis_HLS/$VER/settings64.sh"
+read -r -d '' SCRIPT <<EOF || true
+set -e
+$SETTINGS
+cd /w
+step_hls() {
+    [ -f output/fpga_vectors/stream_in.hex ] || { echo "missing output/fpga_vectors: run cpu-stoikov/model/scripts/export_fpga_vectors.py first"; exit 1; }
+    make -C fpga/hls hls VEC=/w/output/fpga_vectors
+    mkdir -p fpga/reports/csynth && cp fpga/hls/quote_engine_prj/sol1/syn/report/*.rpt fpga/reports/csynth/
+    grep -A 12 "Latency (cycles)" fpga/reports/csynth/quote_engine_csynth.rpt | head -14 || true
+}
+step_cosim() {
+    [ -f output/fpga_vectors_2k/stream_in.hex ] || { echo "missing output/fpga_vectors_2k (export with --max-vectors 2000 --out ../../output/fpga_vectors_2k)"; exit 1; }
+    COSIM=1 make -C fpga/hls hls VEC=/w/output/fpga_vectors_2k
+    mkdir -p fpga/reports/cosim && cp fpga/hls/quote_engine_prj/sol1/sim/report/*.rpt fpga/reports/cosim/
+    cat fpga/reports/cosim/*cosim*.rpt | head -20
+}
+step_probe() { make -C fpga/probe xsim; }
+step_bitstream() { cd fpga/vivado && vivado -mode batch -nojournal -log /w/fpga/reports/vivado.log -source kv260_bd.tcl; }
+case "$STEP" in
+    hls) step_hls ;;
+    cosim) step_cosim ;;
+    probe) step_probe ;;
+    bitstream) step_bitstream ;;
+    all) step_hls; step_probe; step_bitstream ;;
+    shell) exec bash ;;
+    *) echo "unknown step $STEP (hls, cosim, probe, bitstream, all, shell)"; exit 2 ;;
+esac
+EOF
+
+mkdir -p "$ROOT/fpga/reports"
+if [ -n "${NO_DOCKER:-}" ]; then
+    exec bash -c "${SCRIPT//\/w/$ROOT}"
+fi
+[ "$(uname -m)" = x86_64 ] || echo "WARNING: Vivado needs an x86-64 Linux host; this machine is $(uname -m)"
+[ -d "$XILINX/Vivado/$VER" ] || { echo "Vivado $VER not found under $XILINX (set XILINX= / VER=)"; exit 1; }
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --platform linux/amd64 -t "$IMAGE" -f "$ROOT/fpga/docker/Dockerfile.vivado" "$ROOT/fpga/docker"
+TTY=""; [ -t 0 ] && TTY="-it"
+exec docker run --rm $TTY --platform linux/amd64 -v "$XILINX":"$XILINX":ro -v "$ROOT":/w -w /w "$IMAGE" bash -c "$SCRIPT"

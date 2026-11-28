@@ -19,3 +19,8 @@ fpga/vivado/overlay/
 # local
 .DS_Store
 .claude/settings.local.json
+# simulators and board builds
+fpga/probe/obj_dir/
+fpga/probe/sim.log
+fpga/board/build-kv260/
+fpga/reports/vivado.log

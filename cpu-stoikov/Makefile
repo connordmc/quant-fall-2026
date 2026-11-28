@@ -1,5 +1,6 @@
 # CPU contestant: Avellaneda-Stoikov + CST market maker, same quote datapath as the FPGA.
 #   make               build/stoikov_trader, build/test_parity
+#   make test          unit tests (order manager, snipes, inventory rounding); no data needed
 #   make check         bit-exact check against the golden-model vectors (VEC=dir, default ../output/fpga_vectors)
 #   make race          exchange + this contestant + the reference trader, on this machine (see scripts/race_local.sh)
 #   make linux         Linux build in Docker (output in build-linux/)
@@ -20,7 +21,7 @@ DEPS := $(wildcard include/*.hpp) $(wildcard ../matching-engine/include/*.hpp) .
 B ?= build
 VEC ?= ../output/fpga_vectors
 
-all: $(B)/stoikov_trader $(B)/test_parity
+all: $(B)/stoikov_trader $(B)/test_parity $(B)/test_orders
 
 $(B)/stoikov_trader: src/stoikov_trader.cpp $(DEPS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
@@ -28,8 +29,14 @@ $(B)/stoikov_trader: src/stoikov_trader.cpp $(DEPS) | $(B)
 $(B)/test_parity: tests/test_parity.cpp $(DEPS) | $(B)
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
 
+$(B)/test_orders: tests/test_orders.cpp $(DEPS) | $(B)
+	$(CXX) $(CXXFLAGS) $(INC) -o $@ $< $(LDFLAGS)
+
 $(B):
 	mkdir -p $(B)
+
+test: $(B)/test_orders
+	./$(B)/test_orders
 
 check: $(B)/test_parity
 	./$(B)/test_parity $(VEC)
@@ -44,4 +51,4 @@ linux:
 clean:
 	rm -rf build build-linux
 
-.PHONY: all check race linux clean
+.PHONY: all test check race linux clean

@@ -135,7 +135,7 @@ Controls that make the comparison trustworthy:
 |---|---|---|---|
 | 6.1 | `scripts/bench.sh` | Connor | runs N races with one config (names, MSG, START, DUR, SPEED, SNIPE_MS), each into `output/bench/<config>/run<k>/`, then `compare.py` on each and a combined table (mean ± spread of win share, p50, p99) |
 | 6.2 | Remote-contestant mode for `race_local.sh` | Connor | `REMOTE=1`: start only the exchange on `0.0.0.0` and print the command line for each contestant machine |
-| 6.3 | Automated timing-join test | Connor | script: race with `B_DELAY_NS=20000`; assert `invalid == 0`, A wins > 95% of stale quotes, B's `out_ns` p50 − A's ≈ 20 µs ± 5 |
+| 6.3 | ✅ Automated timing-join test (now `tests/integration.sh` I2/I3 + `tests/test_judge.cpp`) | Connor | script: race with `B_DELAY_NS=20000`; assert `invalid == 0`, A wins > 95% of stale quotes, B's `out_ns` p50 − A's ≈ 20 µs ± 5 |
 | 6.4 | Third contestant on the scoreboard | Connor | for the "ARM software alone" baseline next to CPU and FPGA. Up to 8 contestants and 4 colours already work; check the hero bar layout with 3 |
 | 6.5 | Linux exchange host (optional) | Connor | if a Linux box shows up: `make linux` builds it, run with the tuning flags; reduces noise for everyone |
 | 6.6 | Tuned Laptop 2 | Micah/Lucas | Linux if possible: `tools/linux_tune.sh`, `--core --busy-poll 50 --kernel-ts --mlock` |

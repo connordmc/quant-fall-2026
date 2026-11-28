@@ -1,0 +1,19 @@
+# OS environment for AMD Vivado / Vitis HLS 2023.2 (x86-64 Linux only: the tools do not run on Apple
+# silicon, natively or reliably under emulation).
+#
+# The tools themselves are NOT baked into the image (60-100 GB, and the installer needs your AMD account).
+# Install them once on the Linux host under /tools/Xilinx (see fpga/KV260_BUILD.md), then mount them:
+#
+#   docker build --platform linux/amd64 -t kv260-vivado -f fpga/docker/Dockerfile.vivado fpga/docker
+#   fpga/docker/run_vivado.sh hls          # HLS: csim + csynth + IP export
+#   fpga/docker/run_vivado.sh cosim        # C/RTL co-simulation on 2k vectors
+#   fpga/docker/run_vivado.sh bitstream    # block design -> overlay/quote_engine.{bit,hwh}
+FROM --platform=linux/amd64 ubuntu:22.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+        libtinfo5 libncurses5 libx11-6 libxext6 libxrender1 libxtst6 libxi6 libfreetype6 fontconfig \
+        libgtk2.0-0 libnss3 libasound2 libsm6 libxft2 \
+        locales make gcc g++ python3 unzip xz-utils file ca-certificates \
+    && locale-gen en_US.UTF-8 && rm -rf /var/lib/apt/lists/*
+ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+WORKDIR /w

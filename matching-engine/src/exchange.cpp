@@ -28,6 +28,8 @@
 #include "net.hpp"
 #include "lobster.hpp"
 #include "proto.hpp"
+#include "judge.hpp"
+#include "hold.hpp"
 #include "util.hpp"
 
 using namespace proto;
@@ -254,13 +256,11 @@ int run_bench(const Args& a) {
 }
 
 // ------------------------------------------------------------------------------- run
-constexpr uint32_t RING = 1u << 16;
-
 struct Contestant {
     uint32_t id = 0;
     std::string name;
     sockaddr_in oe{}, md{};
-    uint64_t md_sent_ts[RING] = {};      // when Tob seq%RING was sent to this contestant
+    judge::Lane lane;                    // send times and measured reactions per seq (judge.hpp)
     uint64_t orders = 0, cancels = 0, rejects = 0, fills = 0, fill_qty = 0, races = 0, wins = 0;
     int64_t position = 0, cash = 0;      // cash in ticks*shares
     uint64_t fills_last = 0;
@@ -279,8 +279,6 @@ struct Contestant {
     util::Histogram snipe_lat, snipe_slot[SLOTS];
     uint32_t snipe_disp[DISP_BINS] = {};
     // self-reported timing (MSG_TIMING), joined with the exchange-measured reaction to the same seq
-    uint64_t reaction_ns[RING] = {};     // exchange-measured reaction to seq%RING (first message only)
-    uint32_t reaction_seq[RING] = {};    // which seq that slot holds
     util::Histogram t_in, t_compute, t_out, t_total, t_network;
     uint64_t timing_n = 0, timing_invalid = 0, timing_unmatched = 0;
     uint32_t compute_cycles_min = 0, compute_cycles_max = 0, clk_khz = 0;
@@ -294,12 +292,7 @@ inline int disp_bin(uint64_t d) {
 // The live stale quote (at most one at a time).
 struct FlashState { bool active = false; uint32_t seq = 0, id = 0, px = 0, qty = 0; uint8_t side = 0; uint64_t expire = 0; };
 
-// An order held back by the latency slider (as if its cable were longer).
-struct Held { uint64_t release; sockaddr_in from; unsigned char buf[MSG_SIZE]; };
-
 struct PendingMarkout { uint64_t due_hist_ns; uint32_t owner; int8_t sgn; me::Px px; me::Qty qty; };
-
-struct SeqInfo { uint32_t seq = 0; uint32_t mask = 0; uint32_t first = 0; bool raced = false; bool flash = false; };
 
 class Exchange {
 public:
@@ -316,7 +309,6 @@ public:
         if (!a.stats.empty()) stats_f_ = std::fopen(a.stats.c_str(), "w");
         symbol_ = a.messages.substr(a.messages.find_last_of('/') + 1);
         symbol_ = symbol_.substr(0, symbol_.find('_'));
-        held_.resize(web::MAX_CONTESTANTS);
         if (a.http) {
             shared_.ui_path = a.ui;
             http_ = std::make_unique<web::Server>(a.http, &shared_);
@@ -410,20 +402,11 @@ public:
     }
 
 private:
-    // Entry point for every datagram: apply the contestant's extra latency (slider) if any.
+    // Entry point for every datagram: apply the contestant's extra latency (slider) if any (hold.hpp).
     void receive(const unsigned char* buf, const sockaddr_in& from, uint64_t t_rx) {
         if (Contestant* c = by_addr(from)) {
-            auto& q = held_[c->id - 1];
             const int64_t extra = shared_.extra_ns[c->id - 1].load(std::memory_order_relaxed);
-            if (extra > 0 || !q.empty()) {          // keep a contestant's own messages in order
-                Held h;
-                h.release = t_rx + uint64_t(extra > 0 ? extra : 0);
-                if (!q.empty() && q.back().release > h.release) h.release = q.back().release;
-                h.from = from;
-                std::memcpy(h.buf, buf, MSG_SIZE);
-                q.push_back(h);
-                return;
-            }
+            if (holds_.hold(c->id - 1, extra, t_rx, from, buf)) return;
         }
         handle(buf, from, t_rx);
     }
@@ -431,16 +414,8 @@ private:
     // Deliver held messages whose time has come, earliest first across contestants. Their
     // arrival time (for judging and latency) is the release time.
     void release_held(uint64_t now) {
-        while (true) {
-            int best = -1;
-            uint64_t bt = ~0ull;
-            for (int i = 0; i < web::MAX_CONTESTANTS; ++i)
-                if (!held_[i].empty() && held_[i].front().release <= now && held_[i].front().release < bt) { bt = held_[i].front().release; best = i; }
-            if (best < 0) return;
-            const Held h = held_[best].front();
-            held_[best].pop_front();
-            handle(h.buf, h.from, h.release);
-        }
+        hold::Held<sockaddr_in> h;
+        while (holds_.pop_due(now, &h)) handle(h.buf, h.from, h.release);
     }
 
     void handle(const unsigned char* buf, const sockaddr_in& from, uint64_t t_rx) {
@@ -494,24 +469,20 @@ private:
     // the exchange's own send/receive). A total longer than the exchange saw is impossible: a measurement
     // bug on the contestant side, counted as invalid and left out of the stats.
     void on_timing(Contestant& c, const Timing& m) {
-        const uint32_t s = m.trigger_seq;
-        const size_t idx = s % RING;
-        if (s == 0 || c.reaction_seq[idx] != s) { ++c.timing_unmatched; return; }
-        const uint64_t d = c.reaction_ns[idx];
-        const bool valid = m.total_ns <= d;
-        const SeqInfo& si = seqs_[idx];
-        const bool first = si.seq == s && si.first == c.id;
+        const judge::TimingJoin j = judge_.join(c.id, c.lane, m);
+        if (j.status == judge::TimingStatus::UNMATCHED) { ++c.timing_unmatched; return; }
+        const bool valid = j.status == judge::TimingStatus::OK;
         if (tlog_)
-            std::fprintf(tlog_, "%u,%s,%u,%s,%d,%llu,%u,%u,%u,%u,%lld,%u,%u,%d\n", c.id, c.name.c_str(), s,
-                         si.seq == s && si.flash ? "flash" : "quote", int(first), (unsigned long long)d, m.in_ns, m.compute_ns,
-                         m.out_ns, m.total_ns, (long long)d - (long long)m.total_ns, m.compute_cycles, m.clk_khz, int(valid));
+            std::fprintf(tlog_, "%u,%s,%u,%s,%d,%llu,%u,%u,%u,%u,%lld,%u,%u,%d\n", c.id, c.name.c_str(), m.trigger_seq,
+                         j.flash ? "flash" : "quote", int(j.first), (unsigned long long)j.reaction_ns, m.in_ns, m.compute_ns,
+                         m.out_ns, m.total_ns, (long long)j.network_ns, m.compute_cycles, m.clk_khz, int(valid));
         if (!valid) { ++c.timing_invalid; return; }
         ++c.timing_n;
         c.t_in.add(m.in_ns);
         c.t_compute.add(m.compute_ns);
         c.t_out.add(m.out_ns);
         c.t_total.add(m.total_ns);
-        c.t_network.add(d - m.total_ns);
+        c.t_network.add(uint64_t(j.network_ns));
         if (m.compute_cycles) {
             if (!c.compute_cycles_min || m.compute_cycles < c.compute_cycles_min) c.compute_cycles_min = m.compute_cycles;
             c.compute_cycles_max = std::max(c.compute_cycles_max, m.compute_cycles);
@@ -541,62 +512,41 @@ private:
                stage("compute_ns", c.t_compute) + ", " + stage("out_ns", c.t_out) + ", " + stage("total_ns", c.t_total) + "}";
     }
 
-    // Latency and race bookkeeping for the first message a contestant sends in reaction to a Tob.
+    // Latency and race bookkeeping for the first message a contestant sends in reaction to a Tob or
+    // Flash (rules in judge.hpp); this applies the result to the contestant's statistics.
     void judge(Contestant& c, uint32_t s, uint64_t t_rx) {
-        if (s == 0 || s > seq_ || seq_ - s >= RING) return;
-        SeqInfo& si = seqs_[s % RING];
-        if (si.seq != s) return;
-        const uint32_t bit = 1u << c.id;
-        if (si.mask & bit) return;                 // only the first reaction counts
-        if (si.flash) {                            // stale-quote race: winner is decided by the fill
-            const uint64_t sent = c.md_sent_ts[s % RING];
-            if (si.mask == 0) si.first = c.id;     // first arrival (for the timing log only)
-            if (sent && t_rx > sent) {
-                const uint64_t d = t_rx - sent;
-                c.reaction_ns[s % RING] = d;
-                c.reaction_seq[s % RING] = s;
-                c.snipe_lat.add(d);
-                c.snipe_slot[c.slot].add(d);
-                ++c.snipe_disp[disp_bin(d)];
+        const judge::Reaction r = judge_.react(c.id, c.lane, s, t_rx);
+        if (!r.counted) return;
+        if (r.flash) {                             // stale-quote race: winner is decided by the fill
+            if (r.has_latency) {
+                c.snipe_lat.add(r.latency_ns);
+                c.snipe_slot[c.slot].add(r.latency_ns);
+                ++c.snipe_disp[disp_bin(r.latency_ns)];
             }
             ++c.snipe_tries;
-            si.mask |= bit;
             return;
         }
-        const uint64_t sent = c.md_sent_ts[s % RING];
-        if (sent && t_rx > sent) {
-            const uint64_t d = t_rx - sent;
-            c.reaction_ns[s % RING] = d;
-            c.reaction_seq[s % RING] = s;
-            c.lat.add(d);
-            c.lat_window.add(d);
-            c.lat_slot[c.slot].add(d);
-            ++c.disp[disp_bin(d)];
+        if (r.has_latency) {
+            c.lat.add(r.latency_ns);
+            c.lat_window.add(r.latency_ns);
+            c.lat_slot[c.slot].add(r.latency_ns);
+            ++c.disp[disp_bin(r.latency_ns)];
         }
-        if (si.mask == 0) { si.first = c.id; }
-        else {
-            if (!si.raced) {
-                auto& f = contestants_[si.first - 1];
-                ++f.races;
-                ++f.wins;
-                si.raced = true;
-                // rolling window of the last RECENT race winners
-                if (recent_n_ == RECENT) { --contestants_[recent_[recent_i_] - 1].recent_wins; } else ++recent_n_;
-                recent_[recent_i_] = uint8_t(si.first);
-                recent_i_ = (recent_i_ + 1) % RECENT;
-                ++f.recent_wins;
-            }
-            ++c.races;
+        if (r.new_race_winner) {
+            auto& f = contestants_[r.new_race_winner - 1];
+            ++f.races;
+            ++f.wins;
+            // rolling window of the last RECENT race winners
+            if (recent_n_ == RECENT) { --contestants_[recent_[recent_i_] - 1].recent_wins; } else ++recent_n_;
+            recent_[recent_i_] = uint8_t(r.new_race_winner);
+            recent_i_ = (recent_i_ + 1) % RECENT;
+            ++f.recent_wins;
         }
-        si.mask |= bit;
+        if (r.in_race) ++c.races;
     }
 
     // ---- stale-quote race ------------------------------------------------------------------
-    bool is_flash_seq(uint32_t s) const {
-        if (s == 0 || s > seq_ || seq_ - s >= RING) return false;
-        const SeqInfo& si = seqs_[s % RING];
-        return si.seq == s && si.flash;
-    }
+    bool is_flash_seq(uint32_t s) const { return judge_.is_flash(s); }
 
     // Expire the live stale quote, and post a new one at random intervals (0.5x..1.5x the mean,
     // so nobody can anticipate it). A stale SELL sits at today's best bid (you can buy a full spread
@@ -611,19 +561,17 @@ private:
         flash_.px = flash_.side == SIDE_SELL ? last_.bid : last_.ask;
         flash_.qty = uint32_t(args_.snipe_qty);
         flash_.id += 1;
-        flash_.seq = ++seq_;
+        flash_.seq = judge_.open(true);
         flash_.expire = now + uint64_t(args_.snipe_ttl_ms * 1e6);
         flash_.active = true;
         ++flash_sent_;
-        SeqInfo& si = seqs_[flash_.seq % RING];
-        si = SeqInfo{flash_.seq, 0, 0, false, true};
         Flash f{MSG_FLASH, uint16_t(MSG_SIZE), flash_.seq, util::now_ns(), flash_.px, flash_.qty, flash_.id, flash_.side, {}};
         const size_t n = contestants_.size();
         const uint64_t r = rot_++;                 // same fair rotation as market updates
         for (size_t k = 0; k < n; ++k) {
             Contestant& c = contestants_[(r + k) % n];
             ::sendto(fd_, &f, sizeof(f), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
-            c.md_sent_ts[flash_.seq % RING] = util::now_ns();
+            judge::Judge::sent(c.lane, flash_.seq, util::now_ns());
         }
     }
 
@@ -710,12 +658,10 @@ private:
     void publish_if_changed(uint16_t type = MSG_TOB) {
         Tob t{type, uint16_t(MSG_SIZE), 0, 0, book_.best_bid(), uint32_t(book_.bid_qty()), book_.best_ask(),
               uint32_t(book_.ask_qty())};
-        if (seq_ && t.bid == last_.bid && t.bid_qty == last_.bid_qty && t.ask == last_.ask && t.ask_qty == last_.ask_qty) return;
-        t.seq = ++seq_;
+        if (judge_.seq() && t.bid == last_.bid && t.bid_qty == last_.bid_qty && t.ask == last_.ask && t.ask_qty == last_.ask_qty) return;
+        t.seq = judge_.open(false);
         t.exch_ts = util::now_ns();
         last_ = t;
-        SeqInfo& si = seqs_[t.seq % RING];
-        si = SeqInfo{t.seq, 0, 0, false};
         // fairness: rotate which contestant is sent each MARKET update first. The rotation counter
         // advances only on market updates: rotating on seq would be biased, because each market
         // event is followed by contestant-caused updates, so market events would keep landing on
@@ -727,11 +673,11 @@ private:
 
     void send_tob(Contestant& c, const Tob& t, bool record) {
         ::sendto(fd_, &t, sizeof(t), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
-        if (record) c.md_sent_ts[t.seq % RING] = util::now_ns();
+        if (record) judge::Judge::sent(c.lane, t.seq, util::now_ns());
     }
 
     void scoreboard(double el, uint64_t lob_ts) {
-        std::printf("[%6.1fs] replay %s  seq %u  open %zu", el, hms(lob_ts).c_str(), seq_, book_.open_orders());
+        std::printf("[%6.1fs] replay %s  seq %u  open %zu", el, hms(lob_ts).c_str(), judge_.seq(), book_.open_orders());
         for (auto& c : contestants_) {
             const uint64_t fps = c.fills - c.fills_last;
             if (args_.snipe_ms > 0)
@@ -746,7 +692,7 @@ private:
         std::fflush(stdout);
         if (stats_f_) {
             std::fprintf(stats_f_, "{\"t\": %.3f, \"replay_ts_ns\": %llu, \"seq\": %u, \"bid\": %u, \"ask\": %u, \"contestants\": [",
-                         el, (unsigned long long)lob_ts, seq_, last_.bid, last_.ask);
+                         el, (unsigned long long)lob_ts, judge_.seq(), last_.bid, last_.ask);
             for (size_t i = 0; i < contestants_.size(); ++i) {
                 auto& c = contestants_[i];
                 std::fprintf(stats_f_, "%s{\"name\": \"%s\", \"races\": %llu, \"wins\": %llu, \"fills\": %llu, "
@@ -802,7 +748,7 @@ private:
                       "\"snipes\": {\"posted\": %llu, \"taken\": %llu, \"expired\": %llu, \"recent\": %d}, \"contestants\": [",
                       el, started ? "true" : "false", finished_ ? "true" : "false",
                       started ? 0 : args_.wait - int(contestants_.size()), symbol_.c_str(), args_.speed,
-                      hms(lob_ts).c_str(), seq_, last_.bid, last_.bid_qty, last_.ask, last_.ask_qty, recent_n_,
+                      hms(lob_ts).c_str(), judge_.seq(), last_.bid, last_.bid_qty, last_.ask, last_.ask_qty, recent_n_,
                       snipe_mode ? "snipe" : "quote", (unsigned long long)flash_sent_, (unsigned long long)flash_taken_,
                       (unsigned long long)flash_expired_, snipe_n_);
         s += b;
@@ -845,7 +791,7 @@ private:
 
     void summary(double el, size_t replayed) {
         std::string s = "{\"wall_s\": " + std::to_string(el) + ", \"history_messages\": " + std::to_string(replayed) +
-                        ", \"tob_updates\": " + std::to_string(seq_) + ", \"stale_quotes_posted\": " + std::to_string(flash_sent_) +
+                        ", \"tob_updates\": " + std::to_string(judge_.seq()) + ", \"stale_quotes_posted\": " + std::to_string(flash_sent_) +
                         ", \"stale_quotes_taken\": " + std::to_string(flash_taken_) +
                         ", \"stale_quotes_expired\": " + std::to_string(flash_expired_) + ", \"contestants\": [";
         const double mid = (double(last_.bid) + double(last_.ask)) / 2.0;
@@ -892,8 +838,7 @@ private:
     int fd_ = -1;
     size_t start_idx_ = 1;
     std::vector<Contestant> contestants_;
-    std::vector<SeqInfo> seqs_ = std::vector<SeqInfo>(RING);
-    uint32_t seq_ = 0;
+    judge::Judge judge_;
     uint64_t rot_ = 0;
     Tob last_{};
     FILE* stats_f_ = nullptr;
@@ -907,7 +852,7 @@ private:
     std::unique_ptr<web::Server> http_;
     net::Receiver rx_;
     net::Rx rxb_[net::MAX_BATCH];
-    std::vector<std::deque<Held>> held_;
+    hold::Queues<sockaddr_in> holds_{size_t(web::MAX_CONTESTANTS)};
     std::string symbol_;
     bool finished_ = false;
     static constexpr int RECENT = 100;

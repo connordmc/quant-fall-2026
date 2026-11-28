@@ -10,54 +10,43 @@ Status key: ✅ exists and passes · ☐ to do
 
 ## Part 1: Unit tests
 
-### 1.1 What exists today
+### 1.1 Unit tests (status 2026-11-28)
 
-| suite | command | covers | status |
+`make test` at the repo root runs all of these in ~30 s with no data; `make check` adds the bit-exact checks and the Python tests.
+
+| # | suite | command | covers | status |
+|---|---|---|---|---|
+| | matching engine | `make -C matching-engine test` | price-time priority, resting remainders, post-only and IOC, cancel/reduce, best price, background vs contestant priority, flat-map vs reference book, random book invariants, reconciliation, histogram percentiles (10) | ✅ |
+| U1 | wire protocol | `matching-engine/tests/test_proto.cpp` | every field offset the FPGA hard-codes, type codes, little-endian, **golden bytes** of one of each message in `tests/fixtures/messages.hex` (`make fixtures` regenerates after an intended change) | ✅ |
+| U2/U3 | judging + timing join | `matching-engine/tests/test_judge.cpp` on `include/judge.hpp` (moved out of `exchange.cpp`) | earliest arrival wins; only the first message counts; races scored once; out-of-window seqs; flash first-arrival; no latency for updates never sent (**fixed an old bug**: a stale send time from an earlier lap of the ring could be used); Timing OK / INVALID / UNMATCHED, slot reuse, flash + second place (10) | ✅ |
+| U4 | latency slider | `matching-engine/tests/test_hold.cpp` on `include/hold.hpp` (moved out of `exchange.cpp`) | immediate when no delay; release at arrival + delay; order kept when the slider is lowered; lanes released by time; Timing stays behind its orders (5) | ✅ |
+| U5/U6 | order manager + snipes | `cpu-stoikov/tests/test_orders.cpp` on `OrderManager` in `include/stoikov.hpp` (moved out of the trader; now shared with the FPGA board contestant) | post both sides; keep unchanged; cancel+replace; gated side; 4 messages; partial/full fills; reject/cancel; late fill on a replaced order; snipe IOC both sides; unique coids past 4096; inventory rounding (11) | ✅ |
+| U7 | cycle counter RTL | `make -C fpga/probe lint sim` (Verilator 5; `xsim` target for Vivado) | fixed latency at II=1 (min = max), output back-pressure, overflow bin, config packets ignored, disable, 64-bit counter read | ✅ |
+| U9 | board contestant packets | `make -C fpga/board selftest` | the board program's packing + config load + engine, through the HLS C model: 100,000 vectors bit-exact, 0 packing differences | ✅ |
+| | replay correctness | `make -C matching-engine verify` | full INTC day = LOBSTER's top of book, 100.0000% | ✅ |
+| | CPU / FPGA parity | `make -C cpu-stoikov check`, `make -C fpga/hls csim` | both = Python golden model on 100,000 INTC updates | ✅ |
+| | Python model | `pytest cpu-stoikov/model/tests` | calibration, P_up, A-S skew, fixed vs float, gate, backtest accounting (11 pass, 1 skipped: hftbacktest not installed) | ✅ |
+| U8 | HLS cosim | `fpga/docker/run_vivado.sh cosim` | RTL = C model on 2k vectors, latency min = max | ☐ needs Vivado (fpga/KV260_BUILD.md) |
+| U10 | board on hardware | `board_contestant --engine pl --selftest` | the real fabric bit-exact on 100k vectors; probe min = max | ☐ needs the board |
+
+### 1.2 Integration tests (scripted races)
+
+`tests/integration.sh` (or `make integration`), ~3 minutes, results in `output/integration/`:
+
+| # | race | pass if | status |
 |---|---|---|---|
-| matching engine | `make -C matching-engine test` | price-time priority, resting remainders, post-only and IOC, cancel/reduce, best price, background vs contestant priority, flat-map vs reference book, random book invariants, reconciliation counts, histogram percentiles (10 tests) | ✅ |
-| replay correctness | `make -C matching-engine verify` | full INTC day replayed with no contestants = LOBSTER's top of book, 100.0000% | ✅ |
-| CPU model parity | `make -C cpu-stoikov check` | `quote_core` on the CPU = Python golden model on 100,000 INTC updates; inventory rounding rule | ✅ |
-| FPGA C simulation | `make -C fpga/hls csim` | the HLS engine = golden model on the same vectors | ✅ |
-| Python model | `cpu-stoikov/model/.venv/bin/python -m pytest -q cpu-stoikov/model/tests` | LOBSTER I/O, calibration recovers known parameters, P_up table, A-S skew, fixed vs float, gate, backtest accounting (11 pass, 1 skipped: hftbacktest not installed) | ✅ |
+| I1 | two identical contestants, 30 s | stale-quote share's 95% CI contains 50%; no invalid timing | ✅ (312 / 293) |
+| I2 | B handicapped 20 µs | A wins > 95%; B's `out` p50 − A's = 20 ± 5 µs | ✅ (404 / 404; +19.2 µs) |
+| I3 | B slowed 1 ms by the **scoreboard slider** | A wins > 95%; B's network +0.8–1.3 ms; `out` unchanged | ✅ (404 / 404; network +1.03 ms) |
+| I4 | contestants send no Timing | race works, timing n = 0 | ✅ |
+| I5 | SIGINT mid-run | summary.json, timing.csv, exchange.log written and parseable | ✅ |
+| I6 | **FPGA board contestant** (`--engine model`) vs CPU contestant | both trade, valid timing, no cycle counts (the C model has no counter) | ✅ (221 / 183; CI contains 50%) |
 
-**Gap:** judging, the `Timing` join, the latency slider, and the CPU contestant's order management are only checked by running
-races. They live inside `exchange.cpp` / `stoikov_trader.cpp` next to sockets, so they can't be unit-tested yet.
+### 1.3 Still to do (unit/integration)
 
-### 1.2 New unit tests
-
-| # | test file | what to refactor first | cases |
-|---|---|---|---|
-| U1 | `matching-engine/tests/test_proto.cpp` | none | `offsetof` of every field equals the offset documented in `proto.hpp` / README (the FPGA parser hard-codes these); each message is 32 bytes; write a golden hex dump of one of each message to `tests/fixtures/messages.hex` for the FPGA board testbench to reuse |
-| U2 | `matching-engine/tests/test_judge.cpp` | move `judge()`, `on_timing()`, `SeqInfo` and the per-contestant reaction/timing state out of `exchange.cpp` into `include/judge.hpp` (no sockets, time passed in) | earliest arrival wins a quote race; only a contestant's first message per seq counts; a race needs ≥ 2 reactors; old seqs (> RING behind) ignored; flash: `first` set for the earliest arrival; reaction = arrival − send time per contestant (rotating send order) |
-| U3 | (same file) | same | `Timing` join: valid report → `network = reaction − total`; `total > reaction` → `invalid`, not added; unknown seq → `unmatched`; a Timing for a seq overwritten in the ring → `unmatched`; `reset_stats` clears all timing state |
-| U4 | `matching-engine/tests/test_hold.cpp` | move the slider hold queue (`receive` / `release_held`) into `include/hold.hpp` | messages from one contestant keep their order when the delay changes mid-stream; release order across contestants is by release time; the arrival time used for judging is the release time; a `Timing` is held with the orders it follows |
-| U5 | `cpu-stoikov/tests/test_orders.cpp` | move `plan()` + `on_report()` + `SideState` from `stoikov_trader.cpp` into `OrderManager` in `include/stoikov.hpp` (no sockets; outputs into a buffer) | order at desired price is kept (no messages); new price → cancel + new; desired = −1 → cancel only; partial fill keeps the order live; full fill / reject / cancelled clear it; reports for stale coids are ignored; coid wraps past 4096 safely; position and `inv_lots` update from fills |
-| U6 | `cpu-stoikov/tests/test_snipe.cpp` | same refactor | flash SELL → IOC BUY at the flash price and qty, `trigger_seq` = flash seq; ignores inventory limits |
-| U7 | `fpga/probe/tb_latency_probe.v` | n/a (new RTL) | see `fpga/PLAN.md` section 4: known delay D → `LAST_LAT == D`, back-pressure, back-to-back packets at II=1, histogram/min/max, config packets ignored |
-| U8 | `fpga/hls` cosim | n/a | `COSIM=1 make -C fpga/hls hls` on 2k vectors: RTL = C model, latency min = max |
-
-U2–U6 refactors are mechanical (the logic moves, the behaviour doesn't). After each refactor, rerun the integration tests in 1.3 to
-confirm nothing changed. The FPGA board contestant then reuses `OrderManager` (U5) directly, so it gets the same tests for free.
-
-### 1.3 Integration tests (scripted races, ~1 minute each)
-
-`tests/integration.sh` at the repo root, run on one machine:
-
-| # | race | pass if |
-|---|---|---|
-| I1 | two identical contestants, 60 s, stale quotes on | stale-quote win share's 95% CI contains 50%; `timing.invalid == 0` for both |
-| I2 | B handicapped 20 µs (`B_DELAY_NS=20000`) | A wins > 95% of stale quotes; B's self-reported `out` p50 − A's is 20 ± 5 µs; both networks within 2× of each other |
-| I3 | B handicapped 1 ms via the **scoreboard slider** (`curl /control?c=2&extra_us=1000`) | A wins > 95% after the change; B's `network` p50 grows by ≈ 1 ms while its `out` doesn't (the delay is at the exchange) |
-| I4 | exchange with `--timing-log`, contestants with `--timing-every 0` | race works, panel empty, `timing.n == 0`, no crash |
-| I5 | exchange stopped with SIGINT mid-run | `summary.json`, `timing.csv`, `exchange.log` all written and parseable |
-
-Already done by hand once: I1 (189 / 215, two contestants over the LAN address), I2 (404 / 404), I5.
-
-### 1.4 One command for everything
-
-Root `Makefile` target `make check` runs: matching-engine `test` + `verify`, `cpu-stoikov check` + U5/U6, `fpga/hls csim`, pytest,
-then `tests/integration.sh`. Expected time ~3 minutes on a laptop. Run it before every commit that touches `matching-engine/`,
-`cpu-stoikov/` or `fpga/hls/`, and on Laptop 2 after every pull.
+* I7 on the race network: the same I1–I3 with contestants on two machines (`serve.sh` + `contestant.sh`), checked by hand with
+  `compare.py` until the bench tooling (T1/T2) exists.
+* A C++ unit test that drives a full `Exchange` without sockets is not planned: the integration races cover it.
 
 ---
 
@@ -124,11 +113,11 @@ window-specific: `START=10:00:00` and `START=13:00:00`. **3 runs per configurati
 
 | # | step | owner |
 |---|---|---|
-| 1 | U1 (proto offsets + fixtures): quick, and unblocks the FPGA board contestant | Connor |
-| 2 | U5/U6 refactor + tests (`OrderManager`): needed before the FPGA board contestant reuses it | Micah/Lucas |
-| 3 | `tests/integration.sh` I1–I5 + root `make check` | Connor |
+| 1 | ✅ U1 (proto offsets + fixtures) | Connor |
+| 2 | ✅ U5/U6 refactor + tests (`OrderManager`) | Connor |
+| 3 | ✅ `tests/integration.sh` I1–I6 + root `make test` / `make check` | Connor |
 | 4 | T1–T3 bench tooling; run C0, C2 on one machine | Connor |
-| 5 | U2–U4 refactor + tests | Connor |
+| 5 | ✅ U2–U4 refactor + tests | Connor |
 | 6 | network session: B4, C1, C1s, C5 | Connor + Lucas |
 | 7 | FPGA session: B3, C3, C4 | Connor |
 | 8 | final aggregate tables + sweep plot for the slides | everyone |
