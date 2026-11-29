@@ -22,8 +22,8 @@
 |---|---|---|---|---|
 | 1 | **Two-laptop scoreboard run** on real hardware (Ethernet or hotspot) | Connor + Lucas | 1 h | [TWO_CPU_TEST.md](TWO_CPU_TEST.md) |
 | 2 | **Fairness check**: both contestants off the exchange machine, then swap cables (C1, C1s) | Connor + Lucas | 1 h + a switch | TEST_AND_BENCHMARK_PLAN 2.2 |
-| 3 | **Bench tooling**: `bench.sh` (N runs + metadata), remote mode, `aggregate.py`, handicap sweep plot (T1–T4) | Connor | 1 day | TEST_AND_BENCHMARK_PLAN 2.3 |
-| 4 | Run C0 (local fairness) and C2 (handicap sweep 0–100 µs) with the tooling: the calibration curve for the slides | Connor | 2 h | 2.2 |
+| 3 | ✅ **Bench tooling** written and tested (local, sweep, remote with rejoining contestants); per-message latency bench with no networking | Connor | done | TEST_AND_BENCHMARK_PLAN 2.3, 2.3b |
+| 4 | Run C0 (local fairness) and C2 (handicap sweep) with the tooling: the calibration curve for the slides; `make -C fpga/board latency` on Laptop 2 | Connor | 2 h | 2.3b |
 | 5 | **Laptop 2 on Linux + tuned** (`linux_tune.sh`, `--core --busy-poll --kernel-ts --mlock`), C5 tuned vs untuned | Micah / Lucas | half a day | cpu-stoikov/README |
 | 6 | Scoreboard with 3 contestants (CPU, ARM-software, FPGA): check the layout | Connor | 30 min | matching-engine/PLAN 6.4 |
 | 7 | Build the board program in the container: start Docker Desktop, `fpga/docker/build_board.sh` | Connor | 10 min | KV260_BUILD 1 |
@@ -48,6 +48,7 @@
 |---|---|
 | Board setup: Kria Ubuntu + Kria-PYNQ, static IP | KV260_BUILD 4 |
 | `load_overlay.py`, then `board_contestant --engine pl --selftest`: bit-exact on hardware, cycle-counter histogram, PS↔PL round trip | KV260_BUILD 5 |
+| **Per-message FPGA latency with no networking**: `board_contestant --engine pl --latency-bench` (single + burst), plus `--engine sw` on the ARM | KV260_BUILD 5 |
 | ILA cross-check of the cycle counter (one screenshot) | fpga/PLAN 4 |
 | Races: CPU vs FPGA (C3), CPU vs ARM software (C4), 3 runs × 2 windows | TEST_AND_BENCHMARK_PLAN 2.2 |
 | Fill the measured half of the latency report | fpga/PLAN 3 |

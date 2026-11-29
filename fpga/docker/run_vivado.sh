@@ -8,7 +8,12 @@
 #   fpga/docker/run_vivado.sh all          hls, probe, bitstream
 #   fpga/docker/run_vivado.sh shell        interactive shell with the tools on PATH
 #
+#   Tools come from the host directory $XILINX if it exists (x86 Linux host), otherwise from the Docker volume
+#   $XILINX_VOLUME (default "xilinx", filled by fpga/docker/install_vivado.sh; this is how it works on an Apple
+#   silicon Mac, with the container running under Rosetta).
+#
 #   XILINX=/tools/Xilinx   where the tools are installed on the host     VER=2023.2
+#   XILINX_VOLUME=xilinx   Docker volume with the tools (used when $XILINX does not exist on the host)
 #   NO_DOCKER=1            run directly on the host (tools installed there, no container)
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -49,8 +54,16 @@ mkdir -p "$ROOT/fpga/reports"
 if [ -n "${NO_DOCKER:-}" ]; then
     exec bash -c "${SCRIPT//\/w/$ROOT}"
 fi
-[ "$(uname -m)" = x86_64 ] || echo "WARNING: Vivado needs an x86-64 Linux host; this machine is $(uname -m)"
-[ -d "$XILINX/Vivado/$VER" ] || { echo "Vivado $VER not found under $XILINX (set XILINX= / VER=)"; exit 1; }
+VOL=${XILINX_VOLUME:-xilinx}; HOMEVOL=${XILINX_HOME_VOLUME:-xilinx-home}
+if [ -d "$XILINX/Vivado/$VER" ]; then
+    TOOLS=(-v "$XILINX":"$XILINX":ro)
+elif [ "$XILINX" = /tools/Xilinx ] && docker volume inspect "$VOL" >/dev/null 2>&1; then
+    TOOLS=(-v "$VOL":/tools/Xilinx:ro)
+else
+    echo "Vivado $VER not found under $XILINX or in the Docker volume '$VOL'"
+    echo "  install it with: fpga/docker/install_vivado.sh path/to/FPGAs_AdaptiveSoCs_Unified_${VER}_*_Lin64.bin"; exit 1
+fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --platform linux/amd64 -t "$IMAGE" -f "$ROOT/fpga/docker/Dockerfile.vivado" "$ROOT/fpga/docker"
+docker volume create "$HOMEVOL" >/dev/null   # ~/.Xilinx: keeps the Kria board files between runs
 TTY=""; [ -t 0 ] && TTY="-it"
-exec docker run --rm $TTY --platform linux/amd64 -v "$XILINX":"$XILINX":ro -v "$ROOT":/w -w /w "$IMAGE" bash -c "$SCRIPT"
+exec docker run --rm $TTY --platform linux/amd64 "${TOOLS[@]}" -v "$HOMEVOL":/root/.Xilinx -v "$ROOT":/w -w /w "$IMAGE" bash -c "$SCRIPT"

@@ -3,6 +3,9 @@
 //
 //   sudo ./board_contestant --engine pl --name fpga --exchange 10.0.0.1:9000 --params params.hex
 //   sudo ./board_contestant --engine pl --selftest vectors/        bring-up: bit-exact + timing + cycle counter
+//   sudo ./board_contestant --engine pl --latency-bench vectors/ --csv fpga.csv [--burst 16]
+//                                       per-message latency with no networking: engine cycles (cycle counter),
+//                                       ARM->fabric->ARM round trip; also --engine sw / model for comparison
 //        ./board_contestant --engine model ...                     same packets through the HLS C model (any machine)
 //        ./board_contestant --engine sw ...                        quote_core on the ARM: the "software only" baseline
 //
@@ -20,6 +23,8 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <vector>
 
 #include "contestant.hpp"
 #include "pl_backend.hpp"
@@ -35,7 +40,145 @@ struct BoardConfig {
     uint64_t fifo_base = 0xA0000000ull, probe_base = 0xA0010000ull;
     bool probe = true;
     size_t selftest_max = 0;     // 0 = all
+    std::string bench, csv;      // --latency-bench vector dir, per-message CSV output
+    int burst = 1;               // packets in flight per group (1 = one at a time)
 };
+
+// Golden vectors: BOOK packets and their expected answers.
+struct Vec { uint32_t in[8]; uint32_t exp[4]; };
+std::vector<Vec> load_vectors(const std::string& dir, size_t max) {
+    std::ifstream fin(dir + "/stream_in.hex"), fout(dir + "/stream_out.hex");
+    if (!fin || !fout) throw std::runtime_error("missing " + dir + "/stream_in.hex or stream_out.hex");
+    std::vector<Vec> v;
+    std::string li, lo;
+    int32_t wi[8], wo[4];
+    while (std::getline(fin, li) && std::getline(fout, lo)) {
+        if (!stoikov::parse_hex_line(li, wi, 8) || !stoikov::parse_hex_line(lo, wo, 4)) continue;
+        if ((wi[0] & 0xFF) != QE_TYPE_BOOK) continue;
+        Vec x;
+        for (int k = 0; k < 8; ++k) x.in[k] = uint32_t(wi[k]);
+        for (int k = 0; k < 4; ++k) x.exp[k] = uint32_t(wo[k]);
+        v.push_back(x);
+        if (max && v.size() >= max) break;
+    }
+    if (v.empty()) throw std::runtime_error("no book packets in " + dir);
+    return v;
+}
+
+// Per-message latency with no networking at all: every golden vector goes straight into the engine.
+//   engine_cycles     fabric only, from the cycle counter (LAST_LAT one at a time; the per-message log in bursts)
+//   roundtrip_ns      ARM clock: packet written -> answer read (in bursts: the group's time / its size)
+//   roundtrip_cycles  the same in fabric cycles, minus the cost of reading the counter (single mode only)
+template <class Transport>
+int latency_bench(const BoardConfig& bc, Transport& tr, board::Probe* probe, const char* engine) {
+    board::PacketBackend<Transport> be(tr, probe);
+    be.configure(bc.bench + "/stream_in.hex");
+    const std::vector<Vec> vec = load_vectors(bc.bench, bc.selftest_max);
+    const std::string csv_path = bc.csv.empty() ? std::string("latency_") + engine + ".csv" : bc.csv;
+    FILE* csv = std::fopen(csv_path.c_str(), "w");
+    if (!csv) throw std::runtime_error("cannot write " + csv_path);
+    std::fprintf(csv, "msg,seq,engine,engine_cycles,engine_ns,roundtrip_ns,roundtrip_cycles,burst,bit_exact\n");
+    const double cyc_ns = probe ? 1e6 / probe->clk_khz() : 0.0;
+    uint64_t pair = 0;                                         // cost of one counter read pair, in cycles
+    if (probe) {
+        util::Histogram h;
+        for (int k = 0; k < 10000; ++k) { const uint64_t a = probe->counter(); h.add(probe->counter() - a); }
+        pair = h.percentile(50);
+        probe->clear();
+    }
+    util::Histogram eng, rt, rtc;
+    size_t bad = 0, unattributed = 0, log_disagree = 0;
+    const int burst = bc.burst < 1 ? 1 : bc.burst;
+    std::vector<uint32_t> last_lat_seen;                       // single mode: LAST_LAT per message, to cross-check the log
+    for (size_t i = 0; i < vec.size(); i += size_t(burst)) {
+        const size_t n = std::min(size_t(burst), vec.size() - i);
+        uint32_t out[64][4];
+        bool ok[64];
+        int64_t lat[64];
+        uint64_t rt_ns, rt_cyc = 0;
+        const uint32_t log0 = probe ? probe->log_count() : 0;
+        if (n == 1 && burst == 1) {
+            const uint64_t c0 = probe ? probe->counter() : 0;
+            const uint64_t t0 = util::now_ns();
+            ok[0] = tr.xfer(vec[i].in, out[0]);
+            const uint64_t t1 = util::now_ns();
+            const uint64_t c1 = probe ? probe->counter() : 0;
+            rt_ns = t1 - t0;
+            if (probe) rt_cyc = c1 - c0 > pair ? c1 - c0 - pair : 0;
+            lat[0] = -1;
+            if (probe) {
+                if (probe->last_seq() == (vec[i].in[0] >> 8)) { lat[0] = probe->last_lat(); last_lat_seen.push_back(uint32_t(lat[0])); }
+                else { ++unattributed; last_lat_seen.push_back(0xFFFFFFFFu); }
+            }
+        } else {
+            const uint64_t t0 = util::now_ns();
+            for (size_t k = 0; k < n; ++k) tr.send(vec[i + k].in);
+            for (size_t k = 0; k < n; ++k) ok[k] = tr.recv(out[k]);
+            rt_ns = (util::now_ns() - t0) / n;
+            for (size_t k = 0; k < n; ++k) {
+                lat[k] = -1;
+                if (probe) {
+                    if (probe->log_seq(log0 + uint32_t(k)) == (vec[i + k].in[0] >> 8)) lat[k] = probe->log_lat(log0 + uint32_t(k));
+                    else ++unattributed;
+                }
+            }
+        }
+        for (size_t k = 0; k < n; ++k) {
+            const Vec& x = vec[i + k];
+            bool exact = ok[k];
+            for (int w = 0; w < 4; ++w) exact = exact && out[k][w] == x.exp[w];
+            bad += !exact;
+            rt.add(rt_ns);
+            if (n == 1 && burst == 1 && probe) rtc.add(rt_cyc);
+            if (lat[k] >= 0) eng.add(uint64_t(lat[k]));
+            char ec[24] = "", en[24] = "", rc[24] = "";
+            if (lat[k] >= 0) { std::snprintf(ec, sizeof(ec), "%lld", (long long)lat[k]); std::snprintf(en, sizeof(en), "%.2f", double(lat[k]) * cyc_ns); }
+            if (n == 1 && burst == 1 && probe) std::snprintf(rc, sizeof(rc), "%llu", (unsigned long long)rt_cyc);
+            std::fprintf(csv, "%zu,%u,%s,%s,%s,%llu,%s,%d,%d\n", i + k, x.in[0] >> 8, engine, ec, en, (unsigned long long)rt_ns, rc,
+                         burst, int(exact));
+        }
+    }
+    std::fclose(csv);
+    // the hardware log must agree with LAST_LAT for every message it still holds
+    if (probe && burst == 1 && !last_lat_seen.empty()) {
+        const uint32_t total = probe->log_count();
+        const uint32_t first = total > board::Probe::LOG_N ? total - board::Probe::LOG_N : 0;
+        for (uint32_t k = first; k < total && k < last_lat_seen.size(); ++k)
+            log_disagree += probe->log_lat(k) != last_lat_seen[k];
+    }
+    auto ns = [](uint64_t v) { return util::fmt_ns(double(v)); };
+    std::printf("%s: %zu messages%s, %zu not bit-exact -> %s\n", tr.name(), vec.size(),
+                burst > 1 ? (" in bursts of " + std::to_string(burst)).c_str() : "", bad, csv_path.c_str());
+    std::printf("round trip, ARM clock (packet written -> answer read%s): p50 %s p99 %s p99.9 %s max %s\n",
+                burst > 1 ? ", per message in a burst" : "", ns(rt.percentile(50)).c_str(), ns(rt.percentile(99)).c_str(),
+                ns(rt.percentile(99.9)).c_str(), ns(rt.max()).c_str());
+    if (probe) {
+        std::printf("engine only (cycle counter, %u kHz): min %llu p50 %llu p99 %llu max %llu cycles = %.2f ns at p50; "
+                    "%zu messages not attributable\n", probe->clk_khz(), (unsigned long long)(eng.count() ? eng.percentile(0) : 0),
+                    (unsigned long long)eng.percentile(50), (unsigned long long)eng.percentile(99), (unsigned long long)eng.max(),
+                    double(eng.percentile(50)) * cyc_ns, unattributed);
+        if (rtc.count())
+            std::printf("round trip in fabric cycles: p50 %llu (%.0f ns) p99 %llu (counter read pair %llu cycles subtracted)\n",
+                        (unsigned long long)rtc.percentile(50), double(rtc.percentile(50)) * cyc_ns,
+                        (unsigned long long)rtc.percentile(99), (unsigned long long)pair);
+        if (burst == 1) std::printf("per-message log vs LAST_LAT: %zu disagreements\n", log_disagree);
+    }
+    if constexpr (std::is_same_v<Transport, board::SwTransport>) {
+        // the model alone, timed in bulk: a per-call clock read costs more than quote_core itself
+        volatile int64_t sink = 0;
+        const int reps = 20;
+        const uint64_t t0 = util::now_ns();
+        for (int r = 0; r < reps; ++r)
+            for (const Vec& x : vec) {
+                const Quote q = quote_core(int32_t(x.in[1]), int32_t(x.in[2]), int32_t(x.in[3]), int32_t(x.in[4]), int32_t(x.in[5]),
+                                           tr.params(), tr.lut());
+                sink = sink + q.bid + q.ask;
+            }
+        std::printf("quote_core alone, bulk-timed on this CPU: %.2f ns per message\n",
+                    double(util::now_ns() - t0) / double(vec.size() * size_t(reps)));
+    }
+    return (bad || log_disagree) ? 1 : 0;
+}
 
 template <class Backend>
 int race(const stoikov::ContestantConfig& c, Backend& be) {
@@ -122,7 +265,8 @@ int main(int argc, char** argv) {
         auto v = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); std::exit(2); } return argv[++i]; };
         if (k == "--help" || k == "-h") {
             std::printf("usage: board_contestant [--engine pl|model|sw] [--fifo-base ADDR] [--probe-base ADDR] [--no-probe]\n"
-                        "                        [--mem /dev/mem] [--selftest VECTOR_DIR [--selftest-max N]] [options]\n%s",
+                        "                        [--mem /dev/mem] [--selftest VECTOR_DIR [--max N]]\n"
+                        "                        [--latency-bench VECTOR_DIR [--csv FILE] [--burst K] [--max N]] [options]\n%s",
                         stoikov::COMMON_USAGE);
             return 0;
         }
@@ -132,19 +276,28 @@ int main(int argc, char** argv) {
         else if (k == "--no-probe") bc.probe = false;
         else if (k == "--mem") bc.mem = v();
         else if (k == "--selftest") bc.selftest = v();
-        else if (k == "--selftest-max") bc.selftest_max = std::strtoull(v().c_str(), nullptr, 10);
+        else if (k == "--selftest-max" || k == "--max") bc.selftest_max = std::strtoull(v().c_str(), nullptr, 10);
+        else if (k == "--latency-bench") bc.bench = v();
+        else if (k == "--csv") bc.csv = v();
+        else if (k == "--burst") bc.burst = std::atoi(v().c_str());
         else if (!stoikov::parse_common(c, k, v)) { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
     if (!c.qty) { std::fprintf(stderr, "--qty must be > 0\n"); return 2; }
+    if (bc.burst < 1 || bc.burst > 32) { std::fprintf(stderr, "--burst must be 1..32 (the FIFO holds 64 packets)\n"); return 2; }
     try {
         if (bc.engine == "sw") {
-            if (!bc.selftest.empty()) { std::fprintf(stderr, "--selftest is for --engine pl or model (sw: make -C cpu-stoikov check)\n"); return 2; }
+            if (!bc.selftest.empty() || !bc.bench.empty()) {
+                board::SwTransport tr;
+                if (bc.burst > 1) { std::fprintf(stderr, "--burst is for --engine pl or model\n"); return 2; }
+                return bc.bench.empty() ? selftest(bc, tr, nullptr) : latency_bench(bc, tr, nullptr, "sw");
+            }
             stoikov::CpuBackend be(stoikov::load_model(c.params));
             return race(c, be);
         }
         if (bc.engine == "model") {
             board::HlsModelTransport tr;
             if (!bc.selftest.empty()) return selftest(bc, tr, nullptr);
+            if (!bc.bench.empty()) return latency_bench(bc, tr, nullptr, "model");
             board::PacketBackend<board::HlsModelTransport> be(tr, nullptr);
             be.configure(c.params);
             return race(c, be);
@@ -154,6 +307,7 @@ int main(int argc, char** argv) {
             std::unique_ptr<board::Probe> probe;
             if (bc.probe) probe = std::make_unique<board::Probe>(bc.probe_base, bc.mem);
             if (!bc.selftest.empty()) return selftest(bc, tr, probe.get());
+            if (!bc.bench.empty()) return latency_bench(bc, tr, probe.get(), "pl");
             board::PacketBackend<board::AxisFifoTransport> be(tr, probe.get());
             be.configure(c.params);
             std::printf("%s: model loaded into the fabric%s\n", c.name.c_str(),

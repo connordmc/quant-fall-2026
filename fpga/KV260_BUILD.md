@@ -125,6 +125,21 @@ sudo ./board_contestant --engine pl --name fpga --exchange 10.0.0.1:9000 --param
 
 # ARM-only baseline (same binary, quote_core in software): the "what does the fabric add" comparison
 ./board_contestant --engine sw --name arm-sw --exchange 10.0.0.1:9000 --params INTC_2012-06-21.hex
+
+# FPGA latency per message with NO networking: golden vectors straight into the fabric
+sudo ./board_contestant --engine pl --latency-bench fpga_vectors --csv kv260-pl.csv              # one message at a time
+sudo ./board_contestant --engine pl --latency-bench fpga_vectors --csv kv260-pl-burst.csv --burst 16
+./board_contestant --engine sw --latency-bench fpga_vectors --csv kv260-arm-sw.csv               # the ARM in software
+```
+
+`--latency-bench` writes one CSV row per message: `engine_cycles` (fabric only, from the cycle counter; in bursts from its
+per-message log), `roundtrip_ns` (ARM clock, packet written → answer read), `roundtrip_cycles` (the same in fabric cycles) and
+`bit_exact`. No Ethernet, no exchange, no OS network stack is involved. Get the matching CPU numbers on Laptop 2 with
+`make -C fpga/board latency` (writes `output/latency/<host>-sw.csv`), then combine everything:
+
+```bash
+python fpga/board/latency_summary.py kv260-pl.csv kv260-pl-burst.csv kv260-arm-sw.csv output/latency/laptop2-sw.csv \
+       --md fpga/reports/latency_table.md --out output/latency       # table + engine_cycles.png + roundtrip_cdf.png
 ```
 
 What `--selftest` must show before racing:
@@ -146,7 +161,8 @@ Fill `fpga/reports/latency_report.md` (template in `fpga/PLAN.md` section 3) fro
 | packet packing + config load + engine | ✅ 100,000 vectors bit-exact, 0 packing differences | `make -C fpga/board selftest` (HLS C model behind the same packet code) |
 | board contestant in a race | ✅ vs the CPU contestant, 199 / 205 stale quotes, 0 invalid timing reports | `tests/integration.sh I6` (`--engine model`) |
 | hardware engine error path | ✅ clean error without `/dev/mem` | `board_contestant --engine pl` on the Mac |
-| cycle counter RTL | ✅ lint clean; testbench passes (fixed latency, back-pressure, overflow bin, disable, counter read) | `make -C fpga/probe lint sim` (Verilator 5) |
+| cycle counter RTL | ✅ lint clean; testbench passes (fixed latency, back-pressure, overflow bin, disable, counter read, **per-message log checked entry by entry incl. 1,100 messages wrapping the 1,024-entry ring**) | `make -C fpga/probe lint sim` (Verilator 5) |
+| per-message latency bench | ✅ on `model` and `sw` (100,000 messages bit-exact, single and burst 16); the `pl` path (probe reads) needs the board | `make -C fpga/board latency` |
 | aarch64 static build | ☐ needs Docker running | `fpga/docker/build_board.sh` |
 | AXI-Stream FIFO register protocol on hardware | ☐ written from AMD PG080 | first `--selftest` on the board |
 | HLS synthesis, cosim, block design, bitstream | ☐ needs Vivado/Vitis | section 3 |

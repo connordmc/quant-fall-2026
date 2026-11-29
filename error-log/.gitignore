@@ -1,0 +1,5 @@
+# keep only the LaTeX source and the compiled PDF; ignore every other build product
+*
+!.gitignore
+!*.tex
+!*.pdf

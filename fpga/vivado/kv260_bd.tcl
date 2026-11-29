@@ -83,20 +83,33 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config {Master /zynq_ultra_ps
     [get_bd_intf_pins probe_0/s_axi]
 
 # ---- one clock, one reset for everything in the PL
+# (the AXI automation above already clocked the AXI-Lite slaves; the clkrst automation rule refuses pins
+#  on a net that already exists, so wire the rest directly to the same clock net and reset)
+set clk_net [get_bd_nets -of_objects [get_bd_pins zynq_ultra_ps_e_0/pl_clk0]]
 foreach pin {axis_up_32_256/aclk axis_down_128_32/aclk quote_engine_0/ap_clk probe_0/aclk} {
-    apply_bd_automation -rule xilinx.com:bd_rule:clkrst -config {Clk /zynq_ultra_ps_e_0/pl_clk0} [get_bd_pins $pin]
+    set p [get_bd_pins $pin]
+    if {[llength [get_bd_nets -quiet -of_objects $p]] == 0} { connect_bd_net -net $clk_net $p }
 }
+set rst_pin [get_bd_pins rst_ps8_0_*/peripheral_aresetn]
 foreach pin {axis_up_32_256/aresetn axis_down_128_32/aresetn quote_engine_0/ap_rst_n probe_0/aresetn} {
     set p [get_bd_pins -quiet $pin]
     if {$p ne "" && [llength [get_bd_nets -quiet -of_objects $p]] == 0} {
-        connect_bd_net [get_bd_pins rst_ps8_0_*/peripheral_aresetn] $p
+        connect_bd_net -net [get_bd_nets -of_objects $rst_pin] $p
     }
 }
 
-# ---- addresses the board contestant expects
-assign_bd_address -target_address_space /zynq_ultra_ps_e_0/Data -offset $fifo_base -range 64K [get_bd_addr_segs axi_fifo_mm_s_0/S_AXI/*]
-assign_bd_address -target_address_space /zynq_ultra_ps_e_0/Data -offset $probe_base -range 4K [get_bd_addr_segs probe_0/s_axi/*]
+# ---- addresses the board contestant expects (the AXI automation already assigned both slaves somewhere:
+#      move those segments rather than assigning them a second time)
 assign_bd_address
+proc place_seg {slave_glob offset range} {
+    set seg [get_bd_addr_segs -of_objects [get_bd_addr_segs $slave_glob]]
+    set_property range $range $seg
+    set_property offset $offset $seg
+    puts "address: $seg at [get_property offset $seg] range [get_property range $seg]"
+}
+# probe first: automation puts it at 0xA000_4000, inside the FIFO's 64K window
+place_seg probe_0/s_axi/* $probe_base 16K
+place_seg axi_fifo_mm_s_0/S_AXI/* $fifo_base 64K
 
 validate_bd_design
 save_bd_design

@@ -24,3 +24,6 @@ fpga/probe/obj_dir/
 fpga/probe/sim.log
 fpga/board/build-kv260/
 fpga/reports/vivado.log
+fpga/probe/xsim.dir/
+fpga/probe/*.pb
+fpga/reports/*.backup.log

@@ -37,6 +37,7 @@ struct ContestantConfig {
     uint64_t delay_ns = 0;
     uint32_t qty = 100, timing_every = 1;
     double duration = 70;
+    double idle_exit = 0;          // > 0: exit once nothing has arrived for this many seconds (after trading started)
     int core = -1, rt = 0, busy_poll = 0;
     bool mlock = false, kernel_ts = false, no_mm = false;
 };
@@ -58,13 +59,15 @@ bool parse_common(ContestantConfig& c, const std::string& k, ValueFn v) {
     else if (k == "--busy-poll") c.busy_poll = std::atoi(v().c_str());
     else if (k == "--kernel-ts") c.kernel_ts = true;
     else if (k == "--no-mm") c.no_mm = true;
+    else if (k == "--idle-exit") c.idle_exit = std::atof(v().c_str());
     else return false;
     return true;
 }
 
 constexpr const char* COMMON_USAGE =
     "  --name NAME --exchange IP:PORT --params FILE --qty 100 --duration S --delay-ns N --timing-every N\n"
-    "  --no-mm (stale quotes only)  latency: --core N --rt PRIO --mlock --busy-poll US --kernel-ts\n";
+    "  --no-mm (stale quotes only)  --idle-exit S (quit when the exchange has been silent S seconds)\n"
+    "  latency: --core N --rt PRIO --mlock --busy-poll US --kernel-ts\n";
 
 // Applies the process-wide latency settings (clock, pinning, real-time, mlock). Call once before run().
 inline void setup_process(const ContestantConfig& c) {
@@ -113,11 +116,16 @@ public:
 
     void run() {
         const uint64_t end = util::now_ns() + uint64_t(c_.duration * 1e9);
+        const uint64_t idle_ns = uint64_t(c_.idle_exit * 1e9);
+        uint64_t last_rx = util::now_ns();
+        bool got_any = false;
         proto::Tob latest{};
         while (!stop_requested()) {
             const int n = rx_.recv_batch(fd_, buf_, net::MAX_BATCH);
             if (n > 0) {
                 const uint64_t t_user = util::now_ns();
+                last_rx = t_user;
+                got_any = true;
                 uint64_t t_in = 0;
                 bool act = false;
                 for (int i = 0; i < n; ++i) {
@@ -150,7 +158,14 @@ public:
                     on_tob(latest, t_in);
                 }
             }
-            if (((++loops_) & 0xFFF) == 0 && util::now_ns() >= end) break;
+            if (((++loops_) & 0xFFF) == 0) {
+                const uint64_t now = util::now_ns();
+                if (now >= end) break;
+                if (idle_ns && got_any && now - last_rx > idle_ns) {
+                    std::printf("%s: exchange silent for %.0f s, exiting\n", c_.name.c_str(), c_.idle_exit);
+                    break;
+                }
+            }
         }
         report();
     }

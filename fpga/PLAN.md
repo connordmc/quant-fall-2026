@@ -197,15 +197,19 @@ engine. A small hand-written Verilog block that watches the AXI-Stream handshake
 | 0x20 | SUM_LO | R | |
 | 0x24 | SUM_HI | R | |
 | 0x28 | CLK_KHZ | R | build-time constant: the pl_clk0 frequency, so software never guesses |
+| 0x2C | LOG_COUNT | R | BOOK packets logged since the last clear |
 | 0x80–0x104 | HIST[0..32] | R | bin i = latency of i cycles, bin 32 = ≥ 32 |
+| 0x2000 + 8n | LOG[n] | R | **per-message log**, 1,024-entry ring (block RAM): word 0 = seq, word 1 = latency in cycles; message k since the clear is at n = k mod 1024. Reads take 2 cycles; the probe's address space is 16 KB |
 
-### Three things it measures
+### Four things it measures
 
 1. **Engine latency (in hardware).** `LAST_LAT` / `MIN` / `MAX` / histogram. Expected: every value equals the cosim latency (min == max).
    That's the "zero jitter" evidence.
 2. **PS → PL → PS round trip in PL cycles.** The ARM program reads `CNT_LO/HI` just before handing the update to the PL and again
    right after reading the quote back. Both readings come from one clock, so no clock conversion is needed. Subtract the cost of the read itself:
    calibrate by reading the counter twice back to back 10k times and taking the median.
+4. **Every message in a burst.** When packets go into the engine back to back (`--burst`), software can't read `LAST_LAT` after
+   each one; the log keeps every message's latency anyway. `board_contestant --latency-bench` writes them out, one CSV row per message.
 3. **Per-update match with the race.** The ARM program writes the exchange's `Tob.seq` into the packet header seq field, so `LAST_SEQ`
    ties the hardware measurement to the exchange's `trigger_seq`. This is what goes into the self-reported timing message.
 

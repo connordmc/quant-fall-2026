@@ -1,0 +1,537 @@
+\documentclass[10pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% inline code: verbatim-like, breaks anywhere (do not use inside other commands' arguments)
+\DeclareUrlCommand\code{\urlstyle{tt}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\setlist{itemsep=2pt,topsep=3pt}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,columns=fullflexible,frame=single,
+        framesep=3pt,xleftmargin=4pt,xrightmargin=4pt,backgroundcolor=\color{black!4},rulecolor=\color{black!25}}
+\newcommand{\pending}{\textit{pending}}
+\newcommand{\us}{\,\textmu s}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+
+\title{Lab report: KV260 bring-up and FPGA build}
+\author{CPU vs FPGA market-making race (\texttt{quant-fall-2026})}
+\date{27--29 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{description}[leftmargin=0pt]
+  \item[Project.] CPU vs FPGA market-making race: matching engine, CPU Stoikov contestant, and an FPGA contestant whose
+    quote engine runs on the AMD Kria KV260 fabric.
+  \item[Scope.] Every plan, step, error and fix from the two Claude Code sessions working in this repository:
+    session \textbf{A} (KV260 bring-up, HLS, bitstream; \code{quant-fall-2026-6d}; sections~\ref{sec:goal}--\ref{sec:results}) and
+    session \textbf{B} (plans, matching engine, CPU contestant, tests, board software; \code{quant-fall-2026-7b}; section~\ref{sec:sessionb}).
+  \item[Status when written.] HLS passes; the first complete bitstream failed timing at 300\,MHz (E6). After the cycle-counter fix,
+    run~5 \textbf{meets timing at 300\,MHz} and the overlay is built. The board is not yet running the fabric. Items marked
+    \pending{} are updated when that work finishes.
+\end{description}
+
+\tableofcontents
+
+% =====================================================================
+\section{Goal}\label{sec:goal}
+
+Finish everything that needs the KV260 (from \code{STATUS.md}: ``Needs the KV260'' and the Vivado tasks \#10--\#15):
+\begin{enumerate}
+  \item Build the HLS quote engine and check it (C simulation, synthesis, co-simulation).
+  \item Build the bitstream: quote engine + cycle counter (\code{latency_probe}) + AXI4-Stream FIFO + Zynq PS.
+  \item Bring up the board: Kria-PYNQ, load the overlay, run \code{board_contestant --selftest} (bit-exact on hardware).
+  \item Measure per-message latency on the fabric and on the ARM in software, with no networking.
+  \item Race CPU vs FPGA through the matching engine, and fill in \code{fpga/reports/latency_report.md}.
+\end{enumerate}
+
+% =====================================================================
+\section{Setup}\label{sec:setup}
+
+\begin{longtable}{L{2.3cm}L{8.8cm}L{4.2cm}}
+\toprule
+\textbf{piece} & \textbf{what it is} & \textbf{state found}\\
+\midrule\endhead
+Mac & Apple M4 Max, macOS 15 (Darwin 24.6), Docker Desktop 29.9.2 (42\,GB RAM and 12 CPUs given to Docker) & Docker running\\
+Vivado / Vitis HLS 2023.2 & installed earlier into the Docker volume \code{xilinx} by \code{fpga/docker/install_vivado.sh};
+  runs in the x86-64 \code{kv260-vivado} image under Rosetta & \code{vivado v2023.2 (64-bit)}\\
+KV260 & Kria Ubuntu 22.04.4, kernel \code{5.15.0-1027-xilinx-zynqmp}, 4\,GB RAM, 29\,GB SD card (18\,GB free) & on\\
+Link & direct Ethernet: Mac \code{en11} = 192.168.10.1, board \code{eth0} = 192.168.10.2 (NetworkManager profile \code{direct}) & up, 0.5--1.2\,ms ping\\
+Serial & FTDI quad UART/JTAG: \code{/dev/cu.usbserial-XFL13IVOP3OC0..3} & present (fallback console; JTAG for the ILA)\\
+\bottomrule
+\end{longtable}
+
+\textbf{How the board was found:} \code{arp -a} showed \code{192.168.10.2} with MAC \code{00:0a:35:2b:9e:15}; the prefix
+\code{00:0a:35} is the Xilinx OUI. SSH as \code{ubuntu} already worked with a key.
+
+% =====================================================================
+\section{Steps, in order, and why}\label{sec:steps}
+
+\begin{longtable}{L{0.4cm}L{4.5cm}L{4.9cm}L{5.4cm}}
+\toprule
+\textbf{\#} & \textbf{step} & \textbf{why} & \textbf{result}\\
+\midrule\endhead
+1 & Probe the environment: serial ports, \code{arp}, \code{ifconfig}, Docker, SSH & find what already works before asking the user for anything
+  & board reachable, SSH works, Vivado installed, vectors exported\\
+2 & Asked the user for \textbf{passwordless sudo} on the board & PYNQ install, \code{/dev/mem} and bitstream loading need root, and an agent cannot type a password
+  & done: \code{/etc/sudoers.d/90-nopasswd} (undo: delete that file)\\
+3 & Asked the user for \textbf{NAT on the Mac}: \code{net.inet.ip.forwarding=1} and the pf rule \code{nat on en0 from 192.168.10.0/24}
+  & the board had no internet, and Kria-PYNQ needs git, apt and pip. NAT keeps the static IP; macOS Internet Sharing would have changed the subnet
+  & board reaches GitHub (\code{HTTP/2 200}); it already had \code{default via 192.168.10.1}. Resets when the Mac reboots\\
+4 & Started the Kria-PYNQ install on the board in the background & longest board step; runs while the bitstream builds & see E7\\
+5 & Built \code{board_contestant} for aarch64 in Docker (\code{fpga/docker/build_board.sh}) & the board program; static, so it needs no libraries on the board
+  & first try E1; second try: \code{ELF 64-bit LSB executable, ARM aarch64, statically linked}; C model 20,000 updates, 0 mismatches\\
+6 & Copied the binary, \code{load_overlay.py}, \code{INTC_2012-06-21.hex} and \code{fpga_vectors/} to \code{~/race} on the board
+  & everything the board needs except the overlay & done\\
+7 & Ran \code{board_contestant --engine sw --latency-bench} on the board & the ARM-only baseline needs no fabric, so it could run immediately
+  & 100,000 messages, 0 not bit-exact (section~\ref{sec:results})\\
+8 & \code{run_vivado.sh hls} & HLS C simulation + synthesis + IP export: the first real Vivado-tool numbers & first try E2; second try passed\\
+9 & \code{run_vivado.sh probe} (cycle-counter testbench in xsim) & previously only checked in Verilator & \code{all latency_probe tests passed}\\
+10 & \code{run_vivado.sh bitstream}, five times & block design $\to$ implementation $\to$ bitstream; the Tcl had never been run
+  & E3, E4, E5 fixed one by one; run~4 completed but failed timing (E6); run~5 with the fix meets timing (WNS $+0.030$\,ns)\\
+11 & Exported the 2k-vector set (\code{export_fpga_vectors.py --max-vectors 2000}) & input for C/RTL co-simulation & \code{output/fpga_vectors_2k/} written\\
+12 & Co-simulation: \pending & it rebuilds the same HLS project the bitstream reads its IP from, so it waits for the bitstream & \\
+\bottomrule
+\end{longtable}
+
+% =====================================================================
+\section{Errors and fixes}\label{sec:errors}
+
+Each entry gives what we saw (exact text), the cause, the fix, and how the fix was checked.
+
+\subsection*{E1. Docker BuildKit dropped the connection (board program build)}
+\addcontentsline{toc}{subsection}{E1. Docker BuildKit dropped the connection}
+\begin{itemize}
+  \item \textbf{Seen:}
+\begin{lstlisting}
+ERROR: failed to build: listing workers: failed to list workers: Unavailable: error reading from server: EOF
+\end{lstlisting}
+  \item \textbf{When:} \code{fpga/docker/build_board.sh}, started at the same moment as an x86 Vivado container.
+  \item \textbf{Cause:} a transient Docker Desktop BuildKit failure. \code{docker info} was healthy right after, and the next build
+    worked. The most likely trigger is starting an arm64 build and an amd64 (Rosetta) container at the same instant.
+  \item \textbf{Fix:} none needed; reran.
+  \item \textbf{Checked:} the rerun built and self-tested the binary.
+  \item \textbf{Lesson:} if it happens again, run the board build alone before starting the Vivado container.
+\end{itemize}
+
+\subsection*{E2. Vitis HLS C simulation: \texttt{bits/wordsize.h} not found}
+\addcontentsline{toc}{subsection}{E2. Vitis HLS C simulation: bits/wordsize.h not found}
+\begin{itemize}
+  \item \textbf{Seen:}
+\begin{lstlisting}
+/usr/include/features-time64.h:20:10: fatal error: bits/wordsize.h: No such file or directory
+ERROR: [SIM 211-100] 'csim_design' failed: compilation error(s).
+\end{lstlisting}
+  \item \textbf{Cause:} Vitis HLS 2023.2 compiles the testbench with its own bundled gcc 8.3.0. That compiler does not search Ubuntu
+    22.04's multiarch include directory \code{/usr/include/x86_64-linux-gnu}, where \code{bits/wordsize.h} lives. The tools officially
+    support Ubuntu 22.04, but this gap is a known issue with the bundled compiler.
+  \item \textbf{Fix:} in \code{fpga/docker/Dockerfile.vivado},
+    \code{ENV CPATH=/usr/include/x86_64-linux-gnu LIBRARY_PATH=/usr/lib/x86_64-linux-gnu}. The second variable prevents the
+    follow-on link error \code{cannot find crt1.o}.
+  \item \textbf{Checked:} \code{run_vivado.sh hls} $\to$ \code{101025 packets (100000 book updates), 0 mismatches}; synthesis and IP
+    export complete.
+\end{itemize}
+
+\subsection*{E3. Block design: the clock automation rule refused the stream IPs' clock pins}
+\addcontentsline{toc}{subsection}{E3. Block design: clock automation refused}
+\begin{itemize}
+  \item \textbf{Seen} (\code{fpga/vivado/kv260_bd.tcl} line 86):
+\begin{lstlisting}
+ERROR: [BD 41-2168] Errors found in procedure apply_rule:
+INFO: [BD 5-145] Automation rule xilinx.com:bd_rule:clkrst was not applied to object aclk
+\end{lstlisting}
+  \item \textbf{Cause:} the two earlier \code{bd_rule:axi4} automations had already created the \code{pl_clk0} net and clocked the
+    AXI-Lite slaves, including \code{probe_0/aclk}, which serves both the probe's AXI-Lite port and its streams. The \code{clkrst} rule
+    then fails on pins that should join that existing net. The Tcl was written without Vivado to test it, and its own header said to
+    expect fixes here.
+  \item \textbf{Fix:} replaced the automation with direct wiring. For each of \code{axis_up_32_256/aclk}, \code{axis_down_128_32/aclk},
+    \code{quote_engine_0/ap_clk} and \code{probe_0/aclk}: if the pin has no net, \code{connect_bd_net -net <pl_clk0 net>}. Resets are
+    wired the same way to the \code{rst_ps8_0_*/peripheral_aresetn} net.
+  \item \textbf{Checked:} the next run got past this point (and failed at E4).
+\end{itemize}
+
+\subsection*{E4. Block design: address overlap while moving the segments}
+\addcontentsline{toc}{subsection}{E4. Block design: address overlap}
+\begin{itemize}
+  \item \textbf{Seen:}
+\begin{lstlisting}
+CRITICAL WARNING: [BD 41-1294] The proposed address <0xA000_0000 [ 64K ]> is already assigned in address space
+  </zynq_ultra_ps_e_0/Data> by slave segment </probe_0/s_axi/reg0> at <0xA000_4000 [ 16K ]>.
+ERROR: [BD 41-70] Exec TCL: The proposed address '0xA000_0000 [ 64K ]' overlaps with slave segment '/probe_0/s_axi/reg0' ...
+\end{lstlisting}
+  \item \textbf{Cause:} the AXI automation in E3 assigns each slave an address as soon as it is connected: the FIFO at
+    \code{0xA000_0000 [4K]}, the probe at \code{0xA000_4000 [16K]}. The original Tcl then called \code{assign_bd_address -offset ...},
+    which cannot move a segment that is already assigned. The first fix (set \code{range} and \code{offset} on the existing segments)
+    enlarged the FIFO to 64K first, and that window covered where the probe was sitting.
+  \item \textbf{Fix:} a \code{place_seg} helper finds the PS-side segment for each slave and sets its range and offset. The
+    \textbf{probe moves first} (to \code{0xA001_0000}), then the FIFO grows to 64K at \code{0xA000_0000}. These are the addresses
+    \code{pl_transport.hpp} uses.
+  \item \textbf{Checked:} the log prints
+\begin{lstlisting}
+address: /zynq_ultra_ps_e_0/Data/SEG_probe_0_reg0 at 0x00A0010000 range 0x0000004000
+address: /zynq_ultra_ps_e_0/Data/SEG_axi_fifo_mm_s_0_Mem0 at 0x00A0000000 range 0x0000010000
+\end{lstlisting}
+\end{itemize}
+
+\subsection*{E5. Vivado crash at \texttt{launch\_runs}: \texttt{realloc(): invalid pointer} in libudev}
+\addcontentsline{toc}{subsection}{E5. Vivado crash in libudev}
+\begin{itemize}
+  \item \textbf{Seen:}
+\begin{lstlisting}
+INFO: [IP_Flow 19-6924] IPCACHE: Running cache check for IP inst: qe_zynq_ultra_ps_e_0_0
+realloc(): invalid pointer
+Abnormal program termination (6)
+Please check '/w/fpga/vivado/hs_err_pid46.log' for details
+\end{lstlisting}
+    Stack, from \code{hs_err_pid46.log}:
+\begin{lstlisting}
+libc.so.6(realloc+0x36c)
+libudev.so.1(udev_enumerate_scan_devices+0x2a1)
+Vivado/2023.2/lib/lnx64.o/libXil_lmgr11.so(...)
+librdi_commonxillic.so(XilReg::Utils::GetHostInfo(...))
+librdi_commonxillic.so(XilReg::Utils::GetRegInfoWebTalk(...))
+librdi_project.so(HAPRWebtalkHelper::getRegistrationId() const)
+\end{lstlisting}
+  \item \textbf{Cause:} at \code{launch_runs}, Vivado's license manager collects a host ID for WebTalk/registration by enumerating
+    devices with libudev. In this container (x86-64 under Rosetta on Docker Desktop's Linux VM, with no udev database), libudev
+    corrupts or misuses its heap and glibc aborts. It is an environment problem and has nothing to do with our design.
+  \item \textbf{Fix, attempt 1 (failed):} an \code{LD_PRELOAD} library that overrode only \code{udev_enumerate_scan_devices}. It crashed
+    the same way (\code{realloc(): invalid old size}) because \code{libXil_lmgr11.so} does not link libudev: \code{nm -D} shows it
+    imports only \code{dlopen}/\code{dlsym}, and \code{strings} shows it opens \code{libudev.so.1} by name and looks up each function.
+    \code{dlsym} on that handle bypasses \code{LD_PRELOAD} symbol interposition.
+  \item \textbf{Fix, attempt 2 (works):} a complete fake libudev. \code{fpga/docker/fake_udev.c} implements all 20 \code{udev_*}
+    functions that \code{libXil_lmgr11.so} looks up (found with \code{strings | grep ^udev_}); every scan returns an empty list. It is
+    built with \code{-Wl,-soname,libudev.so.1} and preloaded (\code{ENV LD_PRELOAD=/usr/local/lib/fake-libudev.so.1}). Because a library
+    with soname \code{libudev.so.1} is already loaded, glibc's \code{dlopen("libudev.so.1")} returns the fake.
+  \item \textbf{Checked:} the next run passed \code{launch_runs}: \code{Launched qe_axi_fifo_mm_s_0_0_synth_1, ..., synth_1} and
+    \code{Launched impl_1...}.
+  \item \textbf{Side effects:} the preload applies to every process in the image; nothing else there uses libudev. Vivado's hardware
+    manager (JTAG/ILA) may rely on device enumeration, so for the ILA cross-check run Vivado outside the container or without the
+    preload (\code{docker run -e LD_PRELOAD=}).
+\end{itemize}
+
+\subsection*{E6. Timing failed at 300\,MHz: the cycle counter's statistics path}
+\addcontentsline{toc}{subsection}{E6. Timing failed at 300 MHz}
+\begin{itemize}
+  \item \textbf{Seen first} (estimate during placement):
+\begin{lstlisting}
+INFO: [Physopt 32-619] Estimated Timing Summary | WNS=-2.492 | TNS=-3875.678 |
+\end{lstlisting}
+    The worst path needed about $3.33 + 2.49 \approx 5.8$\,ns, which is about 170\,MHz, not 300\,MHz. A total negative slack of
+    $-3{,}876$\,ns means thousands of failing endpoints: a design-wide problem, not one stray path. HLS estimated 2.365\,ns for the
+    quote engine \emph{alone}, so the failing paths were probably outside it.
+  \item \textbf{Post-route result (run 4):} \code{post-route WNS: -2.164714 ns at 299.997009 MHz}; TNS $-3{,}687.847$\,ns;
+    \textbf{2,960 of 16,154 endpoints failing}; hold met (WHS $+0.011$\,ns). A bitstream was written but is \textbf{not used} because it
+    fails timing. Evidence is saved in \code{output/logs/timing_summary_run4_unpipelined_probe.rpt} and
+    \code{output/logs/bitstream_run4.log}.
+  \item \textbf{Worst paths} (all of the top 10 have this shape):
+\begin{lstlisting}
+Source:       qe_i/probe_0/inst/rd_ptr_reg[1]/C
+Destination:  qe_i/probe_0/inst/hist_reg[5][30]/D   (others: hist_reg[23][22], [19][31], [22][27], [20][25], ...)
+Data Path Delay: 5.404ns (logic 2.609ns (48.281%)  route 2.795ns (51.719%))
+Logic Levels: 22 (CARRY8=12 LUT2=1 LUT4=2 LUT5=1 LUT6=3 MUXF7=1 MUXF8=1 RAMD32=1)
+\end{lstlisting}
+  \item \textbf{Root cause:} in the cycle counter (\code{fpga/probe/latency_probe.v}), the cycle a result left the engine ran one
+    combinational chain:
+    \begin{enumerate}[label=(\roman*)]
+      \item LUTRAM read of the input timestamp (\code{ts_mem[rd_ptr]}, RAMD32);
+      \item 64-bit subtract \code{counter - head_ts} (the CARRY8 chain);
+      \item saturation to 32 bits;
+      \item histogram bin decode (MUXF7/F8);
+      \item the increment and enable of the $33 \times 32$-bit histogram counters (1,056 flip-flops), alongside min/max/sum.
+    \end{enumerate}
+    That is about 5.4\,ns of logic and routing against a 3.33\,ns clock. The quote engine itself was never the problem.
+  \item \textbf{Diagnosis and fix came from both sessions:} session B predicted this exact path from reading the RTL before the
+    routed report existed, and wrote a pipelined version tested in Verilator. Session A confirmed it against the routed report,
+    reviewed it, and applied it.
+  \item \textbf{Fix:} a 3-stage statistics pipeline.
+    \begin{itemize}
+      \item s0 registers \code{counter}, \code{head_ts} and \code{head_seq} on the output handshake;
+      \item s1 does the 64-bit subtract;
+      \item s2 saturates and builds a registered one-hot bin (33 bits);
+      \item s3 updates last/count/min/max/sum. Each histogram counter has its own incrementer with a registered enable
+        (\code{if (s2_bin[i]) hist[i] <= hist[i] + 1}), and the log BRAM is written in the same stage.
+    \end{itemize}
+    \textbf{The measured latency is unchanged:} both timestamps are still taken on their handshake cycles; the registers just update
+    3 cycles later. The register map, \code{CLK_KHZ} and the log format are identical. The testbench's \code{drain()} now waits 8
+    cycles instead of 3.
+  \item \textbf{Review change by session A:} the s0--s2 valid bits are also reset on \code{clear_pulse}. Without this, a measurement in
+    flight when software clears the counters lands 1--2 cycles \emph{after} the clear and is counted in the new statistics. Session B
+    reviewed and agreed.
+  \item \textbf{Checked:} \code{make -C fpga/probe lint sim} (Verilator 5.052): lint clean, \code{all latency_probe tests passed}
+    (fixed 7-cycle latency $\times100$ at II~=~1, random back-pressure $\times60$, overflow bin, 1,100-message log wrap checked entry by
+    entry, disable, counter read). The pre-fix RTL is kept at \code{output/logs/latency_probe.v.pre-pipeline}.
+  \item \textbf{If timing still fails}, session B's list of the next likely paths, in order:
+    (1)~s1's 64-bit subtract (fix: a 32-bit difference, since latencies never exceed $2^{32}$ cycles);
+    (2)~the AXI-Lite read mux, \code{ra_q} $\to$ \code{hidx} subtract $\to$ 33:1 histogram mux $\to$ \code{s_axi_rdata}
+    (fix: register the histogram index when the address is accepted);
+    (3)~the 64-bit \code{sum_lat} add.
+    Last resort: \code{pl_mhz 250} (or 150) in \code{kv260_bd.tcl}. Software stays correct because the probe reports the actual clock,
+    but the 300\,MHz figure for the slides would be lost.
+  \item \textbf{Result (run 5, 300\,MHz, pipelined probe): timing met.}
+\begin{lstlisting}
+post-route WNS: 0.029530 ns at 299.997009 MHz
+overlay written to /w/fpga/vivado/overlay (CLK_KHZ 299997, FIFO 0xA0000000, probe 0xA0010000)
+\end{lstlisting}
+    TNS 0.000\,ns, \textbf{0 of 16,798 endpoints failing}; hold met (WHS $+0.013$\,ns). The worst path is now inside the quote engine
+    itself (\code{quote_engine_0/inst/lut_U/ram_reg_bram_0} $\to$ \code{r_2_reg_1030_reg[6]}, 2 logic levels: CARRY8, LUT2), so the
+    probe no longer limits the clock. The margin is small (30\,ps) but positive.
+\end{itemize}
+
+\subsection*{E7. Kria-PYNQ install stalled behind Ubuntu's automatic upgrades}
+\addcontentsline{toc}{subsection}{E7. Kria-PYNQ install stalled}
+\begin{itemize}
+  \item \textbf{Seen:} \code{~/pynq-install.log} stopped after \code{Submodule path 'pynq': checked out 'a056b84...'} for over 10
+    minutes, with no error.
+  \item \textbf{Cause:} \code{install.sh} runs \code{systemctl stop unattended-upgrades.service} before using apt. The board had booted
+    14 minutes earlier, and \code{unattended-upgrade} (pid 3413) was mid-upgrade, holding \code{/var/lib/dpkg/lock-frontend}. Its log
+    shows \code{SIGTERM received, will stop} every 3\,s: it finishes the current package before it exits, so \code{systemctl stop}
+    blocks (\code{deactivating}). The installer is not broken; it is waiting.
+  \item \textbf{Mistakes made while diagnosing this} (neither affected the board):
+    \begin{itemize}
+      \item Session A first concluded the installer had died. Its \code{pgrep -af "install.sh|pip|apt-get" | head -4} filled up with
+        \code{pipewire} lines (which match \code{pip}), so the real process was cut off. \code{ps -eo pid,ppid,cmd} showed
+        \code{bash install.sh -b KV260} alive, as the parent of the blocked \code{systemctl stop}.
+      \item The first ``wait until the installer exits'' loop used \code{ssh board 'pgrep -f "install.sh -b KV260"'}. The remote
+        \code{bash -c} command line contains that same string, so \code{pgrep} always matched itself and the loop could never end.
+        It was replaced with \code{ps -eo cmd | grep -q "^bash [i]nstall.sh"}: anchored, and the bracket stops grep matching itself.
+    \end{itemize}
+  \item \textbf{Fix:} none needed on the board; wait. For future board setups, run
+    \code{sudo systemctl disable --now unattended-upgrades} (or let it finish) \emph{before} Kria-PYNQ's \code{install.sh}.
+  \item \textbf{Status:} \pending.
+\end{itemize}
+
+\subsection*{Non-errors worth recording}
+\addcontentsline{toc}{subsection}{Non-errors worth recording}
+\begin{itemize}
+  \item \code{WARNING: [IP_Flow 19-240] Unknown architecture 'versal' detected.} appears dozens of times in the bitstream log. It is
+    harmless: the install contains only Zynq UltraScale+ device data, so IP definitions that mention Versal cannot be resolved.
+  \item \code{pfctl: Use of -f option, could result in flushing of rules present in the main ruleset added by the system at startup.}
+    and \code{pf already enabled} when NAT was set up: harmless. The NAT rule loaded, and the board reached the internet.
+  \item \code{INFO: [Ipptcl 7-1463] No Compatible Board Interface found.} comes from the HLS IP, which has no board interfaces. Expected.
+\end{itemize}
+
+% =====================================================================
+\section{Results so far}\label{sec:results}
+
+\begin{longtable}{L{4.2cm}L{7.4cm}L{4.0cm}}
+\toprule
+\textbf{measurement} & \textbf{value} & \textbf{how}\\
+\midrule\endhead
+HLS C simulation & 100,000 book updates (101,025 packets), \textbf{0 mismatches} vs the Python/CPU model & \code{run_vivado.sh hls}\\
+HLS latency & \textbf{10 cycles, min = max} (33.33\,ns at 300\,MHz), \textbf{II = 1}, pipelined & \code{fpga/reports/csynth/quote_engine_csynth.rpt}\\
+HLS clock estimate & \textbf{2.365\,ns} vs 3.33\,ns target (0.90\,ns uncertainty) & same\\
+Cycle counter testbench (xsim) & all tests passed & \code{run_vivado.sh probe}\\
+PL clock the PS can make & 299.997\,MHz $\to$ \code{CLK_KHZ 299997} & bitstream log\\
+Post-route timing, run 4 (unpipelined probe) & WNS $-2.165$\,ns, 2,960 / 16,154 endpoints failing (E6) & routed timing summary\\
+\textbf{Post-route timing, run 5 (pipelined probe)} & \textbf{WNS $+0.030$\,ns at 299.997\,MHz}, 0 / 16,798 failing; WHS $+0.013$\,ns & routed timing summary\\
+Utilization (whole design) & 3,868 LUTs (3.30\%), 5,825 registers (2.49\%), 5 block RAM tiles (3.47\%) of the K26 & \code{fpga/reports/impl/utilization.rpt}\\
+ARM program (aarch64, static), C-model self-test in Docker & 20,000 updates, 0 mismatches, 0 packing differences & \code{build_board.sh}\\
+\textbf{ARM Cortex-A53, quote engine in software, on the KV260} & 100,000 messages, \textbf{0 not bit-exact}; round trip p50
+  \textbf{223\,ns}, p99 \textbf{415\,ns}, p99.9 687\,ns, max 240.7\us; \code{quote_core} alone \textbf{40.41\,ns} per message
+  & \code{board_contestant --engine sw --latency-bench} $\to$ \code{~/race/kv260-arm-sw.csv}\\
+For comparison: Mac (M4 Max), C model in Docker & round trip p50 42\,ns, p99 85\,ns & \code{build_board.sh} self-test\\
+Co-simulation, fabric self-test, fabric latency & \pending & \\
+\bottomrule
+\end{longtable}
+
+% =====================================================================
+\section{Session B: plans, matching engine, CPU contestant, tests, board software}\label{sec:sessionb}
+
+Reported by session B (\code{quant-fall-2026-7b}) over a cross-session message on 29 November 2026 and merged here. Session B
+wrote most of the source that session A built and ran. It did not use Vivado or the board.
+
+\subsection{What it was asked, and the plan}
+
+\begin{longtable}{L{0.5cm}L{5.6cm}L{9.5cm}}
+\toprule
+\textbf{\#} & \textbf{request} & \textbf{outcome}\\
+\midrule\endhead
+a & Make a plan from the team Slack (Micah and Lucas: Stoikov on the CPU; Connor: FPGA; Sherry: benchmarking and matching engine;
+  three devices racing over Ethernet) & A plan, with three early findings:
+  \textbf{(1)} the KV260's Ethernet port is wired to the PS (ARM), not the PL, so the FPGA probably loses end to end;
+  \textbf{(2)} the CPU trader in Lucas's \code{hft-model} ran a ``penny / first in line'' rule, not Avellaneda--Stoikov, so the two sides
+  did not run the same model; \textbf{(3)} the macOS UDP stack adds about 70\us{} to every reaction\\
+b & Write \code{fpga/PLAN.md} and \code{matching-engine/PLAN.md} & HLS synthesis, latency report, cycle counter; local engine with self-reported times\\
+c & ``Assume Sherry isn't doing anything''; build the CPU Stoikov contestant, self-contained & \code{cpu-stoikov/}, with code copied in from \code{../hft-model}\\
+d & Commit; benchmark and unit-test plan; two-CPU scoreboard; README & \code{TWO_CPU_TEST.md}, \code{TEST_AND_BENCHMARK_PLAN.md}; commits \code{0ef414b}, \code{09be718}\\
+e & Push & to \code{github.com/connordmc/quant-fall-2026} only. Lucas's repository \code{ngmtuan07/hft-model} was only read; nothing was pushed there\\
+f & Unit tests; KV260 code that compiles; container setup & refactor for tests, \code{board_contestant}, cycle counter, Dockerfiles; commit \code{20a1bd9}\\
+g & ``Is anything left if Vivado and the hardware work?'' & Yes: the measured runs, bench tooling, latency report, demo, and the story that the FPGA likely loses end to end\\
+h & Bench scripts and a per-message FPGA cycle counter & uncommitted (section~\ref{sec:uncommitted})\\
+\bottomrule
+\end{longtable}
+
+\subsection{Key design decisions, and why}
+\begin{itemize}
+  \item \textbf{One source for both contestants:} \code{stoikov_trader} compiles \code{fpga/hls/quote_engine.cpp}, the file the FPGA
+    synthesizes, and loads parameters from the same PARAM+LUT packets at the head of \code{stream_in.hex}. The CPU and FPGA are
+    therefore bit-exact by construction.
+  \item \textbf{Timing message} (type 0x04, 32 bytes): trigger\_seq, in\_ns, compute\_ns, out\_ns, total\_ns, compute\_cycles, clk\_khz.
+    It carries durations only, so no clock sync between machines is needed. The exchange computes
+    \code{network_ns = reaction - total}; a report with total $>$ reaction is counted \emph{invalid}.
+  \item \textbf{AXI4-Stream FIFO (PG080) over \texttt{/dev/mem} instead of DMA:} no DMA buffers or kernel drivers, just MMIO from C++. The
+    old DMA driver \code{fpga/pynq/kv260_quote_engine.py} was deleted.
+  \item \textbf{Shared \texttt{Contestant<Backend>}} (\code{cpu-stoikov/include/contestant.hpp}): the socket loop, order manager, snipes
+    and Timing reports are one implementation for the CPU trader and the board program.
+  \item \textbf{Per-message log in the cycle counter} (turn h): 1,024 entries in block RAM. \code{LOG_COUNT} at 0x2C; \code{LOG[n]} at
+    0x2000\,+\,8n (word 0 = seq, word 1 = latency in cycles). Bursts arrive faster than software can read \code{LAST_LAT}, so the
+    hardware has to store each latency. Cost: 2-cycle register reads and a 16\,KB address space.
+  \item \textbf{Model parameters committed} (\code{cpu-stoikov/params/INTC_2012-06-21.hex}, 1,025 config packets), so laptop~2 needs no
+    Python or data.
+\end{itemize}
+
+\subsection{Errors and fixes in session B}
+
+{\small
+\begin{longtable}{L{0.6cm}L{3.3cm}L{4.0cm}L{3.6cm}L{3.3cm}}
+\toprule
+\textbf{\#} & \textbf{seen} & \textbf{root cause} & \textbf{fix} & \textbf{checked}\\
+\midrule\endhead
+B1 & \code{numba} would not install & the system python3 is 3.15, and numba lags new Python releases & venv on \code{/opt/homebrew/bin/python3.11}
+  & \code{import numba} $\to$ 0.68.1; pytest 11 passed, 1 skipped\\
+B2 & \code{compute (quote_core) p50 0ns p99 1.0us}; every stage a whole number of \textmu s & macOS \code{CLOCK_MONOTONIC} ticks in 1\us{} steps
+  & \code{now_ns()} uses \code{clock_gettime_nsec_np(CLOCK_UPTIME_RAW)} on Apple (about 42\,ns tick); Linux unchanged & compute p99 125\,ns\\
+B3 & \code{serve.sh} exited silently with an empty log & (1) under \code{set -euo pipefail}, \code{ipconfig getifaddr} returns non-zero
+  for interfaces with no address and kills the script; (2) a relative \code{OUT} was resolved after \code{cd}
+  & \code{|| true} in the loop; resolve paths against the caller's directory
+  & two contestants via 192.168.1.53: 404/404 taken, 189/215, 1,314 reports, 0 invalid\\
+B4 & Ctrl-C lost the summary; \code{unbound variable} on macOS & SIGINT killed \code{tee} and the exchange then died on a broken pipe;
+  bash 3.2 rejects empty arrays under \code{set -u} & \code{tee -i}; \code|${A[@]+"${A[@]}"}|
+  & integration I5 writes summary.json, timing.csv, exchange.log; \code{SNIPE_MS=0} runs\\
+B5 & (found in review) a contestant could be credited a latency for an update it was never sent
+  & the lookup used \code{sent_ts[seq % RING]} only, so a send time from the previous lap of the 65,536-entry ring could match
+  & \code{Lane.sent_seq[]} records which seq each send time belongs to & \code{test_judge no_latency_for_updates_never_sent}\\
+B6 & \code{FAIL tests/test_judge.cpp:84: rb.flash && ra.flash && rb.latency_ns == 7 && ra.latency_ns == 9}
+  & the old ``\code{sent_ts != 0} means sent'' check treated a send at $t = 0$ as unsent; redundant after B5
+  & removed the \code{lane.sent_ts[k] &&} condition & judge tests pass\\
+B7 & integration I2 failed with correct numbers & the test assumed contestant A registers first; both retry Hello every 200\,ms, so the
+  order is random & \code{race_local.sh} waits for ``registered as contestant'' in A's log; checks look contestants up by name
+  & I2 passed (403/404; B out $+19.5$\us)\\
+B8 & integration I1: \code{invalid 0/1} & the exchange stamped the send time \emph{after} \code{sendto()} returned (about 3\us{} on
+  macOS), so the contestant could receive the packet before the timestamp existed and its total exceeded the reaction
+  & \code{Judge::sent(now_ns())} \emph{before} \code{::sendto} in \code{flash_tick} and \code{send_tob}
+  & I1 3$\times$ PASS, invalid 0/0 (295/310, 295/310, 292/313)\\
+B9 & \code{cannot pass non-trivial object of type 'std::string' to variadic function [-Wnon-pod-varargs]}
+  & a \code{std::string} passed to a printf-style call & \code{.c_str()} via named locals & warning-free build\\
+B10 & \code{%Warning-WIDTHTRUNC: latency_probe.v:219:82: Bit extraction of array[32:0] requires 6 bit index, not 10 bits.}
+  & histogram index wider than the array & \code{wire [9:0] hidx}, indexed with \code{hidx[5:0]} & Verilator lint clean\\
+B11 & probe testbench: \code{FAIL: timeout} with no checks & a testbench race: the AXI-Lite helpers sampled \code{arready}/\code{rvalid}
+  right at posedge; the DUT holds \code{rvalid} for one cycle with \code{rready = 1}, so the testbench missed it and waited forever
+  & drive and sample at negedge; hold \code{rready}/\code{bready} low until the data is taken; behavioural engine outputs at negedge
+  & \code{all latency_probe tests passed} (also in xsim, step 9)\\
+B12 & \code{failed to connect to the docker API at unix:///Users/connormclaughlin/.docker/run/docker.sock} & Docker Desktop was not running
+  & replaced \code{make kv260} (apt in a plain image) with \code{Dockerfile.board} + \code{build_board.sh}
+  & \textbf{closed by session A}: built and self-tested (step 5)\\
+B13 & \code{matching-engine/Makefile} \code{make linux} used \code{-w /w/exchange} & folder name left over from \code{hft-model}
+  & \code{/w/matching-engine} & not run yet\\
+B14 & (not a bug) identical local runs give identical counts, e.g.\ 96/107 twice & the stale-quote schedule is seeded (rng 20120621) and
+  the send order rotates fairly, so loopback runs repeat & documented in \code{TEST_AND_BENCHMARK_PLAN.md} 2.3b
+  & real spread will come from separate machines\\
+B15 & last full \code{tests/integration.sh} run: \textbf{exit 137 (SIGKILL)} after I1--I3 PASS; I4--I6 did not finish
+  & unknown. Exit 137 is SIGKILL; likely memory pressure from session A's Vivado container (Docker had up to 42\,GB) running at the same time
+  & reran with Vivado idle & \textbf{closed}: \code{make test} passed; I1--I6 all PASS, 0 invalid timing reports\\
+\bottomrule
+\end{longtable}
+}
+
+\subsection{Measured numbers from session B (Mac M4 Max unless noted)}
+
+\begin{longtable}{L{4.5cm}L{11.3cm}}
+\toprule
+\textbf{measurement} & \textbf{value}\\
+\midrule\endhead
+Replay vs LOBSTER INTC (624,039 messages) & top of book exact \textbf{100.0000\%}, top prices match 100.0000\%\\
+Model calibration (INTC) & C\_INV 677, C\_HALF 32768, Q\_RECIP 34318, MAX\_POS 5, unit 488.87 shares\\
+Float vs fixed point & quantization mismatch 3.363\% (at most 1 tick); arithmetic mismatch 0.0\%\\
+numba per call & 12.99\,ns float, 5.83\,ns fixed\\
+Bit-exact checks & HLS csim 0\,/\,100,000; cpu-stoikov 0\,/\,100,000; board model 0\,/\,100,000 and 0 packing differences;
+  latency-bench model and sw 100,000\,/\,100,000 (single and burst 16)\\
+CPU \code{quote_core} & \textbf{1.78--2.42\,ns} per update (bulk timed); in a race p50 below one 42\,ns tick, p99 about 125\,ns, max about 292\,ns\\
+Local race, all on the Mac & reaction \textbf{about 40--65\us{} p50} (macOS UDP stack); contestant total about 5\us{} p50, nearly all \code{sendto}\\
+20\us{} handicap & 404/404 stale quotes to the unhandicapped side; out stage 26\us{} vs 6\us\\
+Integration (last full green run) & I1 312/293; I2 404/0 (B out $+19.2$\us); I3 slider 1\,ms $\to$ 404/0, network $+1.03$\,ms;
+  I4 timing n~=~0; I5 SIGINT outputs written; I6 board (model) vs CPU 221/183, CI contains 50\%\\
+Sweep (tooling test, 10\,s per point; not a result) & B share at $-5$\us{} 94.6\%, 0 56.2\%, $+2$\us{} 15.3\%, $+20$\us{} 0.0\%;
+  a 30\% share $\approx$ 1.3\us\\
+Unit tests & matching engine 10, judge 10, hold 5, proto (offsets and 9 golden messages), orders 11, probe testbench (fixed 7-cycle
+  latency $\times100$ at II~=~1, back-pressure $\times60$, overflow $\times5$, 1,100-message log wrap, disable, counter): all pass\\
+\bottomrule
+\end{longtable}
+
+\subsection{Session B's uncommitted work (turn h)}\label{sec:uncommitted}
+\begin{itemize}
+  \item \code{fpga/probe/latency_probe.v} and testbench: the per-message log.
+  \item \code{fpga/board/}: \code{--latency-bench}, \code{--burst}, \code{SwTransport}, \code{latency_summary.py}, the Makefile
+    \code{latency} target.
+  \item \code{cpu-stoikov/include/contestant.hpp} and \code{scripts/contestant.sh}: \code{--idle-exit}, \code{LOOP=1}.
+  \item \code{matching-engine/scripts/bench.sh}, \code{matching-engine/analysis/aggregate.py}.
+  \item \code{matching-engine/src/exchange.cpp}: the B8 fix.
+  \item Docs: \code{STATUS.md}, \code{TEST_AND_BENCHMARK_PLAN.md}, \code{fpga/KV260_BUILD.md}, \code{fpga/PLAN.md}.
+\end{itemize}
+
+\subsection{Coordination between the two sessions}
+\begin{itemize}
+  \item \textbf{Shared file \texttt{fpga/vivado/kv260\_bd.tcl}:} session B widened the probe's address range from 4K to 16K for the log;
+    session A replaced the address code (E4). Session A checked that the build keeps 16K
+    (\code{SEG_probe_0_reg0 at 0x00A0010000 range 0x0000004000}) and compiles the working-tree \code{latency_probe.v} with the log
+    (\code{LOG_COUNT} at 0x2C, \code{LOG[n]} at 0x2000\,+\,8n), so the board software's log reads at 0x2000--0x3FFF reach it.
+  \item \textbf{Session B's Dockerfiles} were edited by session A (E2, E5). Session B agreed not to touch \code{fpga/vivado},
+    \code{fpga/docker} or \code{fpga/probe} while Vivado runs, and to commit its turn-h work only after the build finishes.
+  \item \textbf{The timing fix (E6)} was a joint result: session B's RTL diagnosis and pipelined probe; session A's routed-timing
+    confirmation, review change and rebuild.
+  \item The B15 kill (exit 137) overlapped with session A's Vivado run. After session A reported Vivado idle, session B reran the suite:
+    \code{make test} passed and I1--I6 all passed with 0 invalid timing reports. Co-simulation was held until then so the two jobs did
+    not compete for memory again.
+\end{itemize}
+
+% =====================================================================
+\section{Files changed by session A}\label{sec:files}
+
+\begin{longtable}{L{5.6cm}L{7.6cm}L{2.4cm}}
+\toprule
+\textbf{file} & \textbf{change} & \textbf{why}\\
+\midrule\endhead
+\code{fpga/docker/Dockerfile.vivado} & \code{CPATH}/\code{LIBRARY_PATH}; build and preload the fake libudev & E2, E5\\
+\code{fpga/docker/fake_udev.c} (new) & 20-function fake libudev & E5\\
+\code{fpga/vivado/kv260_bd.tcl} & direct clock/reset wiring; \code{place_seg}, with the probe moved first & E3, E4\\
+\code{fpga/probe/latency_probe.v}, \code{tb_latency_probe.sv} & session B's 3-stage statistics pipeline, applied by session A, plus
+  the clear of s0--s2 & E6\\
+\code{error-log/lab_report.tex} (new) & this report & \\
+\bottomrule
+\end{longtable}
+
+Generated, not committed: \code{output/logs/} (HLS and bitstream logs, run-4 timing evidence), \code{output/fpga_vectors_2k/},
+\code{fpga/reports/csynth/}, \code{fpga/vivado/kv260_qe/}. On the board: \code{/etc/sudoers.d/90-nopasswd}, \code{~/Kria-PYNQ},
+\code{~/race/}.
+
+% =====================================================================
+\section{Next steps}\label{sec:next}
+\begin{enumerate}
+  \item Copy \code{overlay/quote_engine.{bit,hwh}} (run~5, timing met) to the board.
+  \item Commit (waiting for Connor): session B's turn-h work (integration already green), then session A's changes.
+  \item Co-simulation on the 2k vectors: the RTL latency must equal 10 cycles.
+  \item PYNQ finishes $\to$ \code{sudo -E python3 load_overlay.py overlay/quote_engine.bit} $\to$ \code{board_contestant --engine pl --selftest}.
+    This is the first test of the AXI-Stream FIFO register protocol on real hardware.
+  \item \code{--latency-bench} on the fabric (single and burst 16) $\to$ \code{latency_summary.py} $\to$ latency table and plots.
+  \item CPU vs FPGA races (C3) and CPU vs ARM software (C4); fill in \code{fpga/reports/latency_report.md}.
+  \item Laptop-only work from session B's list: two-laptop run (\code{TWO_CPU_TEST.md}), fairness C1/C1s, C0 and C2 sweeps with
+    \code{bench.sh}, Laptop~2 Linux tuning, demo script, slides, rehearsal, backup recording.
+  \item Framing for the presentation (session B, finding a1): the KV260's network path is PS Linux $\to$ MMIO $\to$ PL, so the FPGA
+    will probably lose end to end. The results to present are the fixed engine latency (zero jitter) and the ``equivalent \textmu s''
+    from the C2 sweep.
+  \item Before the demo: decide whether to keep passwordless sudo on the board, and re-run the Mac NAT commands after any reboot.
+\end{enumerate}
+
+\end{document}

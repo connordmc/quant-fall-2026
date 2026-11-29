@@ -60,7 +60,8 @@ Status key: ✅ exists and passes · ☐ to do
 | B2 model compute, CPU | ns per `quote_core`, bulk-timed | `make -C cpu-stoikov check` (1.9–2.0 ns on this Mac) | ✅; run on Laptop 2 |
 | B3 model compute, FPGA | cycles per update | csynth report, cosim report, probe registers on the board | ☐ `fpga/PLAN.md` sections 2–4 |
 | B4 network floor | UDP round trip per link | `matching-engine/build/udp_pingpong --server` / `--client` | ✅ tool exists; ☐ run per link |
-| B5 end to end | races won, reaction p50/p99/p99.9, where the time goes | races through `serve.sh` / `race_local.sh` + `analysis/compare.py` | ✅ single run; ☐ repeated runs + aggregation |
+| B5 end to end | races won, reaction p50/p99/p99.9, where the time goes | `matching-engine/scripts/bench.sh` + `analysis/aggregate.py` | ✅ tooling (tested local, sweep, remote); ☐ the real runs |
+| B6 per message, **no networking** | FPGA engine cycles per message (cycle counter + its per-message log), ARM↔fabric round trip, the same for the ARM and Laptop 2 in software | `board_contestant --latency-bench` + `fpga/board/latency_summary.py` | ✅ tooling (model/sw tested); ☐ `--engine pl` on the board |
 
 ### 2.2 Race benchmark matrix
 
@@ -78,14 +79,44 @@ window-specific: `START=10:00:00` and `START=13:00:00`. **3 runs per configurati
 | C4 | cpu (Laptop 2) vs arm-only (KV260 running the CPU contestant in software) | demo network | shows what the fabric changes compared with the ARM alone |
 | C5 | tuned vs untuned Laptop 2 (`FLAGS="--core 2 --busy-poll 50 --kernel-ts --mlock"`, Linux) | demo network | how much OS tuning buys, compared with the hardware difference |
 
-### 2.3 Tools to write
+### 2.3 Tools (✅ all written and tested on one machine)
 
 | # | tool | does |
 |---|---|---|
-| T1 | `matching-engine/scripts/bench.sh` | takes a config name + env (names, START, runs), runs warm-up + N runs. Each run goes to `output/bench/<config>/<window>/run<k>/` with `meta.json`: git hash, OS, CPU model, compiler, all flags, start time, the machines' `udp_pingpong` floor. Then runs `compare.py` on each run |
-| T2 | remote mode for T1 | `REMOTE=1`: start only the exchange and print the contestant commands (as `serve.sh` does); waits for them, then continues the loop. Contestants run with `DURATION` long enough for all runs |
-| T3 | `matching-engine/analysis/aggregate.py` | reads every run of a config: mean ± sd across runs of win share, reaction p50/p99/p99.9 and each stage's p50, into `output/bench/summary.csv` and `summary.md` |
-| T4 | sweep plot (in T3) | C2: stale-quote win share vs handicap, with the CI band. The FPGA result (C3) is drawn on it as a horizontal line, and where they cross gives the equivalent µs difference |
+| T1 ✅ | `matching-engine/scripts/bench.sh` | takes a config name + env (names, START, runs), runs warm-up + N runs. Each run goes to `output/bench/<config>/<window>/run<k>/` with `meta.json`: git hash, OS, CPU model, compiler, all flags, start time, the machines' `udp_pingpong` floor. Then runs `compare.py` on each run |
+| T2 ✅ | remote mode for T1 | `REMOTE=1`: start only the exchange and print the contestant commands (as `serve.sh` does); waits for them, then continues the loop. Contestants run with `DURATION` long enough for all runs |
+| T3 ✅ | `matching-engine/analysis/aggregate.py` | reads every run of a config: mean ± sd across runs of win share, reaction p50/p99/p99.9 and each stage's p50, into `output/bench/summary.csv` and `summary.md` |
+| T4 ✅ | sweep plot (in T3) | C2: stale-quote win share vs handicap, with the CI band. The FPGA result (C3) is drawn on it as a horizontal line, and where they cross gives the equivalent µs difference |
+
+### 2.3b Commands for each configuration
+
+```bash
+# C0 local fairness, C2 handicap sweep (one machine)
+CONFIG=C0-local matching-engine/scripts/bench.sh
+CONFIG=C2-sweep SWEEP="-20000 -5000 -2000 0 1000 2000 5000 10000 20000 50000 100000" RUNS=2 matching-engine/scripts/bench.sh
+
+# C1 / C1s fairness on the network: CPU contestants on two machines, neither on the exchange machine
+#   on each contestant machine:  LOOP=1 EXCHANGE=<exchange-ip>:9000 NAME=<name> cpu-stoikov/scripts/contestant.sh
+CONFIG=C1-net MODE=remote NOTES="laptop2 port 1, laptop3 port 2" matching-engine/scripts/bench.sh
+CONFIG=C1s-net-swapped MODE=remote NOTES="cables swapped" matching-engine/scripts/bench.sh
+
+# C3 CPU vs FPGA, C4 CPU vs ARM software (KV260: LOOP=1 BIN=./board_contestant FLAGS="--engine pl" ... or "--engine sw")
+CONFIG=C3-cpu-vs-fpga MODE=remote matching-engine/scripts/bench.sh
+CONFIG=C4-cpu-vs-arm MODE=remote matching-engine/scripts/bench.sh
+
+# all configurations in one table; C3's FPGA share on the C2 calibration curve
+cpu-stoikov/model/.venv/bin/python matching-engine/analysis/aggregate.py output/bench
+cpu-stoikov/model/.venv/bin/python matching-engine/analysis/aggregate.py output/bench/C2-sweep --mark "FPGA=output/bench/C3-cpu-vs-fpga:fpga"
+
+# B6 per-message latency without networking (fpga/KV260_BUILD.md section 5)
+make -C fpga/board latency                                   # this machine's CPU (run on Laptop 2 too)
+sudo ./board_contestant --engine pl --latency-bench fpga_vectors --csv kv260-pl.csv     # on the KV260
+```
+
+Each run is in `output/bench/<config>/w<HHMMSS>/run<k>/` (summary.json, timing.csv, logs, meta.json, results.md); warm-up runs
+go under `warmup/` and are excluded. `aggregate.py` writes `runs.csv`, `summary.csv/.md`, and for sweeps `sweep.md/.png`.
+Note: on one machine, identical contestants repeat the same split run after run (the stale-quote schedule is seeded and the send
+order rotates fairly), so local runs show ~0 spread; across machines the spread is real.
 
 ### 2.4 Procedure for every benchmark session
 
@@ -116,7 +147,7 @@ window-specific: `START=10:00:00` and `START=13:00:00`. **3 runs per configurati
 | 1 | ✅ U1 (proto offsets + fixtures) | Connor |
 | 2 | ✅ U5/U6 refactor + tests (`OrderManager`) | Connor |
 | 3 | ✅ `tests/integration.sh` I1–I6 + root `make test` / `make check` | Connor |
-| 4 | T1–T3 bench tooling; run C0, C2 on one machine | Connor |
+| 4 | ✅ T1–T4 bench tooling; ☐ run C0, C2 on one machine | Connor |
 | 5 | ✅ U2–U4 refactor + tests | Connor |
 | 6 | network session: B4, C1, C1s, C5 | Connor + Lucas |
 | 7 | FPGA session: B3, C3, C4 | Connor |

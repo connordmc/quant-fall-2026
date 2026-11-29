@@ -570,8 +570,10 @@ private:
         const uint64_t r = rot_++;                 // same fair rotation as market updates
         for (size_t k = 0; k < n; ++k) {
             Contestant& c = contestants_[(r + k) % n];
-            ::sendto(fd_, &f, sizeof(f), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
+            // send time is taken BEFORE sendto: the packet can arrive before sendto returns, and the
+            // exchange-measured reaction must contain the contestant's own (Timing join validity)
             judge::Judge::sent(c.lane, flash_.seq, util::now_ns());
+            ::sendto(fd_, &f, sizeof(f), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
         }
     }
 
@@ -672,8 +674,8 @@ private:
     }
 
     void send_tob(Contestant& c, const Tob& t, bool record) {
+        if (record) judge::Judge::sent(c.lane, t.seq, util::now_ns());   // before sendto, as for stale quotes
         ::sendto(fd_, &t, sizeof(t), 0, reinterpret_cast<const sockaddr*>(&c.md), sizeof(c.md));
-        if (record) judge::Judge::sent(c.lane, t.seq, util::now_ns());
     }
 
     void scoreboard(double el, uint64_t lob_ts) {

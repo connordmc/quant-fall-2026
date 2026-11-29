@@ -25,7 +25,7 @@ module tb_latency_probe;
     wire             sink_tvalid;
     reg              sink_tready = 1;
 
-    reg  [11:0] awaddr = 0, araddr = 0;
+    reg  [13:0] awaddr = 0, araddr = 0;
     reg         awvalid = 0, wvalid = 0, bready = 0, arvalid = 0, rready = 0;
     reg  [31:0] wdata = 0;
     wire        awready, wready, bvalid, arready, rvalid;
@@ -76,6 +76,8 @@ module tb_latency_probe;
     longint exp_count = 0, exp_sum = 0, exp_min = 64'hFFFFFFFF, exp_max = 0, exp_last = 0;
     longint exp_hist [0:32];
     reg [23:0] exp_last_seq = 0;
+    longint exp_log_lat [$];             // every measured BOOK packet since the last clear, in order
+    reg [23:0] exp_log_seq [$];
     always @(posedge clk) begin
         if (src_tvalid && src_tready) begin
             in_ts.push_back(cyc);
@@ -89,20 +91,22 @@ module tb_latency_probe;
                 if (l < exp_min) exp_min = l;
                 if (l > exp_max) exp_max = l;
                 exp_hist[l >= 32 ? 32 : l]++;
+                exp_log_lat.push_back(l);
+                exp_log_seq.push_back(in_seq[0]);
             end
             void'(in_ts.pop_front()); void'(in_book.pop_front()); void'(in_seq.pop_front());
         end
     end
 
     // ---- AXI-Lite helpers: drive and sample at the falling edge (DUT outputs are stable there)
-    task automatic axi_write(input [11:0] a, input [31:0] d);
+    task automatic axi_write(input [13:0] a, input [31:0] d);
         @(negedge clk); awaddr = a; wdata = d; awvalid = 1; wvalid = 1;
         @(negedge clk); while (!awready) @(negedge clk);
         awvalid = 0; wvalid = 0;
         while (!bvalid) @(negedge clk);
         bready = 1; @(negedge clk); bready = 0;
     endtask
-    task automatic axi_read(input [11:0] a, output [31:0] d);
+    task automatic axi_read(input [13:0] a, output [31:0] d);
         @(negedge clk); araddr = a; arvalid = 1;
         @(negedge clk); while (!arready) @(negedge clk);
         arvalid = 0;
@@ -131,24 +135,37 @@ module tb_latency_probe;
     endtask
     task automatic drain();
         while (q_due.size() > 0 || in_ts.size() > 0) @(posedge clk);
-        repeat (3) @(posedge clk);
+        repeat (8) @(posedge clk);        // the statistics pipeline updates a few cycles after the handshake
     endtask
     task automatic check_stats(input string tag);
         reg [31:0] v;
-        axi_read(12'h14, v); expect_eq({tag, " COUNT"}, v, exp_count);
-        axi_read(12'h0C, v); expect_eq({tag, " LAST_LAT"}, v, exp_last);
-        axi_read(12'h10, v); expect_eq({tag, " LAST_SEQ"}, v, exp_last_seq);
-        axi_read(12'h18, v); expect_eq({tag, " MIN"}, v, exp_min);
-        axi_read(12'h1C, v); expect_eq({tag, " MAX"}, v, exp_max);
-        axi_read(12'h20, v); expect_eq({tag, " SUM_LO"}, v, exp_sum & 32'hFFFFFFFF);
+        axi_read(14'h14, v); expect_eq({tag, " COUNT"}, v, exp_count);
+        axi_read(14'h0C, v); expect_eq({tag, " LAST_LAT"}, v, exp_last);
+        axi_read(14'h10, v); expect_eq({tag, " LAST_SEQ"}, v, exp_last_seq);
+        axi_read(14'h18, v); expect_eq({tag, " MIN"}, v, exp_min);
+        axi_read(14'h1C, v); expect_eq({tag, " MAX"}, v, exp_max);
+        axi_read(14'h20, v); expect_eq({tag, " SUM_LO"}, v, exp_sum & 32'hFFFFFFFF);
         for (integer b = 0; b <= 32; b++) begin
-            axi_read(12'h80 + 4 * b, v);
+            axi_read(14'h80 + 4 * b, v);
             expect_eq($sformatf("%s HIST[%0d]", tag, b), v, exp_hist[b]);
+        end
+        check_log(tag);
+    endtask
+    // per-message log: entry for packet k (since the clear) at index k mod 1024
+    task automatic check_log(input string tag);
+        reg [31:0] v, n;
+        integer first;
+        axi_read(14'h2C, n); expect_eq({tag, " LOG_COUNT"}, n, exp_log_lat.size());
+        first = exp_log_lat.size() > 1024 ? exp_log_lat.size() - 1024 : 0;   // older entries were overwritten
+        for (integer k = first; k < exp_log_lat.size(); k++) begin
+            axi_read(14'h2000 + 8 * (k % 1024), v); expect_eq($sformatf("%s LOG[%0d].seq", tag, k), v, exp_log_seq[k]);
+            axi_read(14'h2004 + 8 * (k % 1024), v); expect_eq($sformatf("%s LOG[%0d].lat", tag, k), v, exp_log_lat[k]);
         end
     endtask
     task automatic clear_all();
-        axi_write(12'h00, 32'h3);
+        axi_write(14'h00, 32'h3);
         exp_count = 0; exp_sum = 0; exp_min = 64'hFFFFFFFF; exp_max = 0; exp_last = 0; exp_last_seq = 0;
+        exp_log_lat.delete(); exp_log_seq.delete();
         for (integer b = 0; b <= 32; b++) exp_hist[b] = 0;
     endtask
 
@@ -159,8 +176,8 @@ module tb_latency_probe;
         rstn = 1;
         repeat (2) @(posedge clk);
 
-        axi_read(12'h28, v); expect_eq("CLK_KHZ", v, CLK_KHZ);
-        axi_read(12'h18, v); expect_eq("MIN after reset", v, 32'hFFFFFFFF);
+        axi_read(14'h28, v); expect_eq("CLK_KHZ", v, CLK_KHZ);
+        axi_read(14'h18, v); expect_eq("MIN after reset", v, 32'hFFFFFFFF);
 
         // 1. fixed latency, back to back at one packet per cycle (II=1)
         delay = 7;
@@ -188,19 +205,26 @@ module tb_latency_probe;
         check_stats("overflow");
         expect_eq("overflow bin", exp_hist[32], 5);
 
-        // 4. disabled: nothing counted
-        axi_write(12'h00, 32'h1);            // clear, enable = 0
+        // 3b. more messages than the log holds: the ring keeps the newest 1024, LOG_COUNT keeps counting
         clear_all();
-        axi_write(12'h00, 32'h0);
+        delay = 5;
+        send(1100, 8'd0, 20000, 0);
+        drain();
+        check_stats("log wrap");
+
+        // 4. disabled: nothing counted
+        axi_write(14'h00, 32'h1);            // clear, enable = 0
+        clear_all();
+        axi_write(14'h00, 32'h0);
         delay = 7;
         send(10, 8'd0, 100, 0);
         drain();
-        axi_read(12'h14, v); expect_eq("disabled COUNT", v, 0);
-        axi_write(12'h00, 32'h2);            // re-enable
+        axi_read(14'h14, v); expect_eq("disabled COUNT", v, 0);
+        axi_write(14'h00, 32'h2);            // re-enable
 
         // 5. counter: LO then HI is one consistent 64-bit value that keeps increasing
-        axi_read(12'h04, lo1); axi_read(12'h08, hi);
-        axi_read(12'h04, lo2);
+        axi_read(14'h04, lo1); axi_read(14'h08, hi);
+        axi_read(14'h04, lo2);
         expect_eq("counter increases", lo2 > lo1, 1);
         expect_eq("counter hi (short sim)", hi, 0);
 
