@@ -4,14 +4,31 @@
     sudo -E python3 load_overlay.py overlay/quote_engine.bit        # .hwh must sit next to the .bit
 
 The fabric stays programmed after this exits, so board_contestant can then use it through /dev/mem.
-It prints the PL clock and checks that the cycle counter and the AXI-Stream FIFO answer at the
-addresses board_contestant expects.
+It prints the PL clock and checks that the cycle counter and the PS<->PL path answer at the addresses
+board_contestant expects. Two overlays exist:
+    fast    fpga/vivado/kv260_bd.tcl       AXI4 mailbox at 0xB0000000 (board_contestant --pl-path mailbox, the default)
+    legacy  fpga/vivado/kv260_bd_fifo.tcl  AXI-Stream FIFO at 0xA0000000 (board_contestant --pl-path fifo)
+The overlay's IP list decides which is checked, and the matching --pl-path is printed.
 """
+import os
 import sys
 
 from pynq import MMIO, Overlay
 
-FIFO_BASE, PROBE_BASE = 0xA0000000, 0xA0010000
+FIFO_BASE, PROBE_BASE, MBOX_BASE = 0xA0000000, 0xA0010000, 0xB0000000
+MBOX_MAGIC = 0x4D424F58                   # "MBOX", STATUS word 2 of fpga/mailbox/axi_mailbox.v
+# Which overlay is in the fabric now, for board_contestant to check before it touches any fabric address: a read
+# from a PS port the loaded design does not use hangs the whole board (it happened: error-log E14). /run is
+# cleared at boot, so after a reboot (fabric unprogrammed) the file is gone and board_contestant refuses too.
+STATE_FILE = "/run/kv260-overlay"
+
+
+def write_state(path: str, bit: str) -> None:
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(f"path={path}\nbit={os.path.abspath(bit)}\n")
+    except OSError as e:
+        print(f"WARNING: could not write {STATE_FILE} ({e}): board_contestant will refuse to run without --no-overlay-check")
 
 
 def main() -> int:
@@ -23,10 +40,25 @@ def main() -> int:
     clk_khz = probe.read(0x28)
     print(f"cycle counter: CLK_KHZ = {clk_khz} (the clock the bitstream met timing at); counter = {probe.read(0x04)}")
     clock_ok = set_pl_clock(clk_khz / 1000.0, probe)
-    fifo = MMIO(FIFO_BASE, 0x1000)
-    fifo.write(0x08, 0xA5)                # reset transmit FIFO
-    print(f"AXI-Stream FIFO: transmit vacancy = {fifo.read(0x0C)} words")
-    ok = 0 < clk_khz < 1_000_000 and fifo.read(0x0C) > 0
+    # Which overlay: read its .hwh ourselves. PYNQ's ip_dict can be stale (it caches overlay metadata: after
+    # loading the mailbox overlay it still listed the legacy FIFO), and probing 0xB0000000 is not safe on the
+    # legacy overlay, where HPM1_FPD is disabled and a read there could hang the bus.
+    hwh = os.path.splitext(bit)[0] + ".hwh"
+    with open(hwh, encoding="utf-8", errors="replace") as f:
+        is_mailbox = 'INSTANCE="mbox_0"' in f.read()
+    write_state("mailbox" if is_mailbox else "fifo", bit)
+    if is_mailbox:                        # fast path
+        mbox = MMIO(MBOX_BASE, 0x1000)
+        magic, launched = mbox.read(0x38), mbox.read(0x34)
+        print(f"AXI4 mailbox: STATUS magic = {magic:#010x} (expect {MBOX_MAGIC:#010x}), packets launched = {launched}"
+              " -> board_contestant --pl-path mailbox")
+        path_ok = magic == MBOX_MAGIC
+    else:                                 # legacy path
+        fifo = MMIO(FIFO_BASE, 0x1000)
+        fifo.write(0x08, 0xA5)            # reset transmit FIFO
+        print(f"AXI-Stream FIFO: transmit vacancy = {fifo.read(0x0C)} words -> board_contestant --pl-path fifo")
+        path_ok = fifo.read(0x0C) > 0
+    ok = 0 < clk_khz < 1_000_000 and path_ok
     print("OK" if ok and clock_ok else "FAIL: " + ("PL clock does not match CLK_KHZ" if ok else
                                                   "registers not where expected (check the address editor in Vivado)"))
     return 0 if ok and clock_ok else 1

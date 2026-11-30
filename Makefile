@@ -1,6 +1,6 @@
 # One command for every test in the repo.
 #   make test         unit tests only, no data needed (~30 s): matching engine, order manager, protocol,
-#                     cycle-counter RTL (if Verilator is installed)
+#                     cycle-counter and PS<->PL mailbox RTL (if Verilator is installed)
 #   make check        test + bit-exact checks on the golden vectors + Python model tests (needs output/fpga_vectors
 #                     and the Python venv; see README quick start)
 #   make integration  scripted races I1-I6 (needs data/lobster INTC, ~3 minutes)
@@ -14,8 +14,9 @@ test:
 	$(MAKE) -s -C cpu-stoikov test
 ifneq ($(HAVE_VERILATOR),)
 	$(MAKE) -s -C fpga/probe lint sim | grep -E "passed|FAIL"
+	$(MAKE) -s -C fpga/mailbox lint sim | grep -E "passed|FAIL"
 else
-	@echo "verilator not installed: skipping the cycle-counter RTL tests"
+	@echo "verilator not installed: skipping the cycle-counter and mailbox RTL tests"
 endif
 
 check: test

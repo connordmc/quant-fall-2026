@@ -10,9 +10,12 @@
 //        ./board_contestant --engine sw ...                        quote_core on the ARM: the "software only" baseline
 //
 // Engines:
-//   pl     AXI4-Stream FIFO at --fifo-base (default 0xA0000000) -> quote_engine; cycle counter at
-//          --probe-base (default 0xA0010000; --no-probe to run without it). Needs root (/dev/mem) and the
-//          overlay loaded (fpga/board/load_overlay.py).
+//   pl     the fabric. --pl-path mailbox (default): AXI4 mailbox at --mbox-base (default 0xB0000000, HPM1_FPD)
+//          -> quote_engine, one 32-byte store in and one 16-byte load out (fpga/mailbox, fpga/vivado/kv260_bd.tcl).
+//          --pl-path fifo: LEGACY AXI4-Stream FIFO at --fifo-base (default 0xA0000000), overlay from
+//          kv260_bd_fifo.tcl. --mbox-ack: the mailbox's ACK mode (fallback, see pl_transport.hpp).
+//          Cycle counter at --probe-base (default 0xA0010000; --no-probe to run without it) on both paths.
+//          Needs root (/dev/mem) and the matching overlay loaded (fpga/board/load_overlay.py).
 //   model  the HLS C model (fpga/hls/quote_engine.cpp) behind the same packet code: tests everything but the
 //          hardware, on a laptop.
 //   sw     quote_core on this CPU (exactly what cpu-stoikov runs).
@@ -37,12 +40,36 @@ void on_signal(int) { g_stop = 1; }
 
 struct BoardConfig {
     std::string engine = "pl", mem = "/dev/mem", selftest;
-    uint64_t fifo_base = 0xA0000000ull, probe_base = 0xA0010000ull;
+    uint64_t fifo_base = 0xA0000000ull, probe_base = 0xA0010000ull, mbox_base = 0xB0000000ull;
+    std::string pl_path = "mailbox";   // mailbox (fast) | fifo (legacy)
+    bool mbox_ack = false;
+    bool overlay_check = true;            // --no-overlay-check skips check_overlay()
     bool probe = true;
     size_t selftest_max = 0;     // 0 = all
     std::string bench, csv;      // --latency-bench vector dir, per-message CSV output
     int burst = 1;               // packets in flight per group (1 = one at a time)
 };
+
+// Refuses to touch the fabric unless load_overlay.py has loaded an overlay since boot and it is the one this
+// --pl-path needs. Reading an address on a PS port the loaded design does not use (or reading the fabric before
+// any bitstream is loaded) hangs the whole board until a power cycle (error-log E14).
+void check_overlay(const BoardConfig& bc) {
+    if (!bc.overlay_check) return;
+    const char* state = "/run/kv260-overlay";
+    std::ifstream f(state);
+    if (!f) throw std::runtime_error(std::string("no overlay loaded since boot (") + state + " missing): run "
+                                     "`sudo python3 load_overlay.py overlay/quote_engine.bit` first. Touching the fabric now could hang "
+                                     "the board (--no-overlay-check to override)");
+    std::string line, path, bit;
+    while (std::getline(f, line)) {
+        if (line.rfind("path=", 0) == 0) path = line.substr(5);
+        else if (line.rfind("bit=", 0) == 0) bit = line.substr(4);
+    }
+    if (path != bc.pl_path)
+        throw std::runtime_error("the loaded overlay (" + bit + ") is the " + (path.empty() ? std::string("unknown") : path) +
+                                 " design, but --pl-path is " + bc.pl_path + ": use --pl-path " + path +
+                                 " or load the other overlay. Its addresses would hang the board (--no-overlay-check to override)");
+}
 
 // Golden vectors: BOOK packets and their expected answers.
 struct Vec { uint32_t in[8]; uint32_t exp[4]; };
@@ -63,6 +90,79 @@ std::vector<Vec> load_vectors(const std::string& dir, size_t max) {
     }
     if (v.empty()) throw std::runtime_error("no book packets in " + dir);
     return v;
+}
+
+// Where the ARM -> fabric -> ARM round trip goes, per message, all on the fabric's cycle counter:
+//
+//   c0 = counter read by the ARM         ...ARM writes 8 words + length to the FIFO...
+//   tin  = packet enters the engine      (probe LAST_TIN)
+//   tout = answer leaves the engine      (probe LAST_TOUT)
+//   cs = counter read once the ARM sees the answer in the receive FIFO
+//   c1 = counter read after the ARM has read the answer out
+//
+//   to_fabric = tin - c0    ARM register writes, FIFO store-and-forward, 32->256 bit width converter
+//   engine    = tout - tin  the quote engine alone (11 cycles)
+//   to_arm    = cs - tout   128->32 bit converter, receive FIFO, the ARM's polling loop noticing
+//   arm_read  = c1 - cs     the ARM reading the length and 4 answer words
+//
+// Each counter read samples the counter when the request reaches the fabric, so a stage that starts or ends
+// with one includes about half of a register read's round trip (printed as read_rtt so it can be accounted for).
+// Writes <csv>-stages.csv. Returns the number of messages that were not bit-exact or not attributable.
+//
+// On the mailbox path the read that sees the answer also takes it, so "fabric -> ARM sees it" includes reading
+// it and "ARM reads answer" is only copying it out of a register (~0).
+template <class Transport>
+static size_t stage_pass(const BoardConfig&, Transport& tr, board::Probe& probe, const std::vector<Vec>& vec,
+                         const std::string& csv_path) {
+    using board::Mmio;
+    const double cyc_ns = 1e6 / probe.clk_khz();
+    util::Histogram rr;
+    for (int k = 0; k < 10000; ++k) { const uint32_t a = probe.cnt_lo(); Mmio::fence(); rr.add(probe.cnt_lo() - a); }
+    const uint64_t read_rtt = rr.percentile(50);
+    std::string path = csv_path;
+    const size_t dot = path.rfind(".csv");
+    path = (dot == std::string::npos ? path : path.substr(0, dot)) + "-stages.csv";
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) throw std::runtime_error("cannot write " + path);
+    std::fprintf(f, "msg,seq,to_fabric_cycles,engine_cycles,to_arm_cycles,arm_read_cycles,total_cycles,read_rtt_cycles,clk_khz,bit_exact\n");
+    util::Histogram h[5];
+    size_t bad = 0, no_regs = 0;
+    for (size_t i = 0; i < vec.size(); ++i) {
+        uint32_t out[4];
+        const uint32_t c0 = probe.cnt_lo();
+        Mmio::fence();                                   // the writes start only after c0 is sampled
+        tr.send(vec[i].in);
+        bool ok = tr.wait();
+        Mmio::fence();
+        const uint32_t cs = probe.cnt_lo();
+        Mmio::fence();
+        ok = ok && tr.read(out);
+        Mmio::fence();
+        const uint32_t c1 = probe.cnt_lo();
+        const uint32_t tin = probe.last_tin(), tout = probe.last_tout();
+        bool exact = ok && probe.last_seq() == (vec[i].in[0] >> 8);
+        for (int w = 0; w < 4; ++w) exact = exact && out[w] == vec[i].exp[w];
+        if (tin == 0 && tout == 0) { ++no_regs; continue; }
+        if (!exact) { ++bad; continue; }
+        const uint32_t s[5] = {tin - c0, tout - tin, cs - tout, c1 - cs, c1 - c0};
+        for (int k = 0; k < 5; ++k) h[k].add(s[k]);
+        std::fprintf(f, "%zu,%u,%u,%u,%u,%u,%u,%llu,%u,1\n", i, vec[i].in[0] >> 8, s[0], s[1], s[2], s[3], s[4],
+                     (unsigned long long)read_rtt, probe.clk_khz());
+    }
+    std::fclose(f);
+    if (no_regs == vec.size()) {
+        std::printf("stage breakdown: skipped (this bitstream's cycle counter has no LAST_TIN/LAST_TOUT; rebuild the overlay)\n");
+        return 0;
+    }
+    std::printf("stage breakdown, %llu messages (fabric cycles, %.1f ns each; one register read round trip = %llu cycles) -> %s\n",
+                (unsigned long long)h[4].count(), cyc_ns, (unsigned long long)read_rtt, path.c_str());
+    const char* names[5] = {"ARM -> fabric (writes, FIFO, width conv)", "engine", "fabric -> ARM sees it (conv, FIFO, poll)",
+                            "ARM reads answer", "total"};
+    for (int k = 0; k < 5; ++k)
+        std::printf("  %-42s p50 %5llu (%8.1f ns)  p99 %5llu  max %llu\n", names[k], (unsigned long long)h[k].percentile(50),
+                    double(h[k].percentile(50)) * cyc_ns, (unsigned long long)h[k].percentile(99), (unsigned long long)h[k].max());
+    if (bad) std::printf("  %zu messages not bit-exact or not attributable\n", bad);
+    return bad;
 }
 
 // Per-message latency with no networking at all: every golden vector goes straight into the engine.
@@ -177,6 +277,8 @@ int latency_bench(const BoardConfig& bc, Transport& tr, board::Probe* probe, con
         std::printf("quote_core alone, bulk-timed on this CPU: %.2f ns per message\n",
                     double(util::now_ns() - t0) / double(vec.size() * size_t(reps)));
     }
+    if constexpr (std::is_same_v<Transport, board::AxisFifoTransport> || std::is_same_v<Transport, board::MailboxTransport>)
+        if (probe && burst == 1) bad += stage_pass(bc, tr, *probe, vec, csv_path);
     return (bad || log_disagree) ? 1 : 0;
 }
 
@@ -264,7 +366,9 @@ int main(int argc, char** argv) {
         const std::string k = argv[i];
         auto v = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); std::exit(2); } return argv[++i]; };
         if (k == "--help" || k == "-h") {
-            std::printf("usage: board_contestant [--engine pl|model|sw] [--fifo-base ADDR] [--probe-base ADDR] [--no-probe]\n"
+            std::printf("usage: board_contestant [--engine pl|model|sw] [--pl-path mailbox|fifo] [--mbox-base ADDR] [--mbox-ack]\n"
+                        "                        [--no-overlay-check]\n"
+                        "                        [--fifo-base ADDR] [--probe-base ADDR] [--no-probe]\n"
                         "                        [--mem /dev/mem] [--selftest VECTOR_DIR [--max N]]\n"
                         "                        [--latency-bench VECTOR_DIR [--csv FILE] [--burst K] [--max N]] [options]\n%s",
                         stoikov::COMMON_USAGE);
@@ -272,6 +376,10 @@ int main(int argc, char** argv) {
         }
         if (k == "--engine") bc.engine = v();
         else if (k == "--fifo-base") bc.fifo_base = std::strtoull(v().c_str(), nullptr, 0);
+        else if (k == "--mbox-base") bc.mbox_base = std::strtoull(v().c_str(), nullptr, 0);
+        else if (k == "--pl-path") bc.pl_path = v();
+        else if (k == "--mbox-ack") bc.mbox_ack = true;
+        else if (k == "--no-overlay-check") bc.overlay_check = false;
         else if (k == "--probe-base") bc.probe_base = std::strtoull(v().c_str(), nullptr, 0);
         else if (k == "--no-probe") bc.probe = false;
         else if (k == "--mem") bc.mem = v();
@@ -283,7 +391,7 @@ int main(int argc, char** argv) {
         else if (!stoikov::parse_common(c, k, v)) { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
     }
     if (!c.qty) { std::fprintf(stderr, "--qty must be > 0\n"); return 2; }
-    if (bc.burst < 1 || bc.burst > 32) { std::fprintf(stderr, "--burst must be 1..32 (the FIFO holds 64 packets)\n"); return 2; }
+    if (bc.burst < 1 || bc.burst > 32) { std::fprintf(stderr, "--burst must be 1..32 (the mailbox holds 32 answers)\n"); return 2; }
     try {
         if (bc.engine == "sw") {
             if (!bc.selftest.empty() || !bc.bench.empty()) {
@@ -303,19 +411,31 @@ int main(int argc, char** argv) {
             return race(c, be);
         }
         if (bc.engine == "pl") {
-            board::AxisFifoTransport tr(bc.fifo_base, bc.mem);
+            if (bc.pl_path != "mailbox" && bc.pl_path != "fifo") {
+                std::fprintf(stderr, "unknown --pl-path %s (mailbox, fifo)\n", bc.pl_path.c_str());
+                return 2;
+            }
+            check_overlay(bc);                 // before the first fabric access (the probe below reads registers)
             std::unique_ptr<board::Probe> probe;
             if (bc.probe) probe = std::make_unique<board::Probe>(bc.probe_base, bc.mem);
-            if (!bc.selftest.empty()) return selftest(bc, tr, probe.get());
-            if (!bc.bench.empty()) return latency_bench(bc, tr, probe.get(), "pl");
-            board::PacketBackend<board::AxisFifoTransport> be(tr, probe.get());
-            be.configure(c.params);
-            std::printf("%s: model loaded into the fabric%s\n", c.name.c_str(),
-                        probe ? (", cycle counter at " + std::to_string(probe->clk_khz()) + " kHz").c_str() : "");
-            const int rc = race(c, be);
-            if (be.errors()) std::printf("%s: %llu quote engine errors (no quote sent for those updates)\n", c.name.c_str(),
-                                         (unsigned long long)be.errors());
-            return rc;
+            auto run_pl = [&](auto& tr) -> int {
+                using T = std::decay_t<decltype(tr)>;
+                std::printf("PS<->PL path: %s\n", tr.name());
+                if (!bc.selftest.empty()) return selftest(bc, tr, probe.get());
+                if (!bc.bench.empty()) return latency_bench(bc, tr, probe.get(), "pl");
+                board::PacketBackend<T> be(tr, probe.get());
+                be.configure(c.params);
+                std::printf("%s: model loaded into the fabric%s\n", c.name.c_str(),
+                            probe ? (", cycle counter at " + std::to_string(probe->clk_khz()) + " kHz").c_str() : "");
+                const int rc = race(c, be);
+                if (be.errors()) std::printf("%s: %llu quote engine errors (no quote sent for those updates)\n", c.name.c_str(),
+                                             (unsigned long long)be.errors());
+                return rc;
+            };
+            if (bc.pl_path == "mailbox") { board::MailboxTransport tr(bc.mbox_base, bc.mem, bc.mbox_ack); return run_pl(tr); }
+            if (bc.pl_path == "fifo") { board::AxisFifoTransport tr(bc.fifo_base, bc.mem); return run_pl(tr); }
+            std::fprintf(stderr, "unknown --pl-path %s (mailbox, fifo)\n", bc.pl_path.c_str());
+            return 2;
         }
         std::fprintf(stderr, "unknown --engine %s (pl, model, sw)\n", bc.engine.c_str());
         return 2;

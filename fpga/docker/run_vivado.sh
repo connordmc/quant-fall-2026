@@ -4,7 +4,8 @@
 #   fpga/docker/run_vivado.sh hls          Vitis HLS: csim + csynth + IP export  -> fpga/reports/csynth/
 #   fpga/docker/run_vivado.sh cosim        C/RTL co-simulation on output/fpga_vectors_2k -> fpga/reports/cosim/
 #   fpga/docker/run_vivado.sh probe        cycle-counter testbench in xsim
-#   fpga/docker/run_vivado.sh bitstream    block design + implementation -> fpga/vivado/overlay/, fpga/reports/impl/
+#   fpga/docker/run_vivado.sh bitstream    block design (fast mailbox path) + implementation -> fpga/vivado/overlay/, fpga/reports/impl/
+#   fpga/docker/run_vivado.sh bitstream-fifo   LEGACY block design (AXI-Stream FIFO path) -> fpga/vivado/overlay_fifo/, fpga/reports/impl_fifo/
 #   fpga/docker/run_vivado.sh all          hls, probe, bitstream
 #   fpga/docker/run_vivado.sh shell        interactive shell with the tools on PATH
 #
@@ -39,14 +40,16 @@ step_cosim() {
 }
 step_probe() { make -C fpga/probe xsim; }
 step_bitstream() { cd fpga/vivado && vivado -mode batch -nojournal -log /w/fpga/reports/vivado.log -source kv260_bd.tcl; }
+step_bitstream_fifo() { cd fpga/vivado && vivado -mode batch -nojournal -log /w/fpga/reports/vivado_fifo.log -source kv260_bd_fifo.tcl; }
 case "$STEP" in
     hls) step_hls ;;
     cosim) step_cosim ;;
     probe) step_probe ;;
     bitstream) step_bitstream ;;
+    bitstream-fifo) step_bitstream_fifo ;;
     all) step_hls; step_probe; step_bitstream ;;
     shell) exec bash ;;
-    *) echo "unknown step $STEP (hls, cosim, probe, bitstream, all, shell)"; exit 2 ;;
+    *) echo "unknown step $STEP (hls, cosim, probe, bitstream, bitstream-fifo, all, shell)"; exit 2 ;;
 esac
 EOF
 

@@ -1,7 +1,7 @@
 # Building and running on the KV260
 
 Everything the KV260 needs is in this folder and compiles once you have the two build environments below.
-Nothing here has run on real hardware or in Vivado yet. Section 6 lists exactly what has been checked and how.
+Everything here has now run in Vivado and on the board (see `error-log/lab_report.pdf`). Section 6 is the original pre-hardware checklist.
 
 There are three things to build, each in a different place:
 
@@ -9,7 +9,7 @@ There are three things to build, each in a different place:
 |---|---|---|---|
 | **board contestant** (C++, the program on the ARM) | KV260 ARM, Ubuntu 22.04 | aarch64 Ubuntu 22.04 container (Mac with Docker Desktop is fine) | `fpga/board/build-kv260/board_contestant` |
 | **quote engine IP** (HLS) | the fabric | Vitis HLS 2023.2, **x86-64 Linux** | `fpga/hls/quote_engine_prj/sol1/impl/ip` + reports |
-| **bitstream** (engine + cycle counter + FIFO + PS) | the fabric | Vivado 2023.2, **x86-64 Linux** | `fpga/vivado/overlay/quote_engine.{bit,hwh}` |
+| **bitstream** (engine + cycle counter + AXI4 mailbox + PS; legacy: FIFO) | the fabric | Vivado 2023.2, **x86-64 Linux** | `fpga/vivado/overlay/quote_engine.{bit,hwh}` |
 
 ```
 Mac (or any machine)                          x86-64 Linux + Vivado/Vitis 2023.2            KV260 (Kria Ubuntu 22.04 + PYNQ)
@@ -86,7 +86,9 @@ From the repo root, in order:
 | `fpga/docker/run_vivado.sh hls` | C simulation (100k vectors) + synthesis + IP export | `0 mismatches`; `fpga/reports/csynth/quote_engine_csynth.rpt`: Interval **1**, latency min = max, estimated clock ≤ 3.33 ns |
 | `fpga/docker/run_vivado.sh cosim` | RTL co-simulation (export 2k vectors first: fpga/PLAN.md 2.1) | `Pass`; RTL latency equals the csynth latency |
 | `fpga/docker/run_vivado.sh probe` | cycle-counter testbench in xsim | `all latency_probe tests passed` |
-| `fpga/docker/run_vivado.sh bitstream` | block design + implementation + bitstream | prints `post-route WNS: ... ns`; must be ≥ 0. Writes `fpga/vivado/overlay/` and `fpga/reports/impl/` |
+| `fpga/docker/run_vivado.sh bitstream` | block design (fast AXI4 mailbox path, `kv260_bd.tcl`) + implementation + bitstream | prints `post-route WNS: ... ns`; must be ≥ 0. Writes `fpga/vivado/overlay/` and `fpga/reports/impl/` |
+| `fpga/docker/run_vivado.sh bitstream-fifo` | LEGACY block design (AXI-Stream FIFO path, `kv260_bd_fifo.tcl`), kept for comparison | writes `fpga/vivado/overlay_fifo/` and `fpga/reports/impl_fifo/` |
+| `make -C fpga/mailbox sim` | mailbox RTL testbench (Verilator) | `all axi_mailbox tests passed` |
 
 If **timing fails** (negative WNS): set `pl_mhz 250` at the top of `fpga/vivado/kv260_bd.tcl` and rerun `bitstream` (the cycle counter
 and software pick up the new clock automatically).
@@ -113,8 +115,11 @@ in the Vivado GUI, look at the failing step, and fix the property name or IP ver
 ## 5. On the board, every session
 
 ```bash
-# load the fabric (stays loaded until reboot); checks that the FIFO and the cycle counter answer
-sudo -E python3 load_overlay.py overlay/quote_engine.bit
+# load the fabric (stays loaded until reboot); checks the cycle counter and the PS<->PL path, sets the clock,
+# and records which overlay is loaded in /run/kv260-overlay (board_contestant refuses a mismatched --pl-path:
+# reading the other design's addresses hangs the board, error-log E14)
+sudo -E python3 load_overlay.py overlay/quote_engine.bit          # fast mailbox path (default --pl-path mailbox)
+# sudo -E python3 load_overlay.py overlay_fifo/quote_engine.bit   # LEGACY FIFO path: then add --pl-path fifo below
 
 # bring-up: every golden vector through the real fabric, round-trip time, cycle-counter histogram
 sudo ./board_contestant --engine pl --selftest fpga_vectors

@@ -14,6 +14,8 @@ fpga/hls/tb
 fpga/hls/quote_engine_prj/
 fpga/vivado/kv260_qe/
 fpga/vivado/overlay/
+fpga/vivado/overlay_fifo/
+fpga/vivado/kv260_qe_fifo/
 *.jou
 *.log
 # local
@@ -22,6 +24,8 @@ fpga/vivado/overlay/
 # simulators and board builds
 fpga/probe/obj_dir/
 fpga/probe/sim.log
+fpga/mailbox/obj_dir/
+fpga/mailbox/sim.log
 fpga/board/build-kv260/
 fpga/reports/vivado.log
 fpga/probe/xsim.dir/

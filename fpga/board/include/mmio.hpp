@@ -38,8 +38,21 @@ public:
     Mmio(const Mmio&) = delete;
     Mmio& operator=(const Mmio&) = delete;
 
+    // Raw pointer into the mapping, for wide (128-bit) accesses that rd()/wr() cannot express.
+    volatile uint8_t* ptr(uint32_t reg) const { return map_ + off_ + reg; }
+
     uint32_t rd(uint32_t reg) const { return *reinterpret_cast<volatile const uint32_t*>(map_ + off_ + reg); }
     void wr(uint32_t reg, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(map_ + off_ + reg) = v; }
+
+    // Wait until every earlier register access has completed. Accesses to different peripherals (the FIFO and
+    // the cycle counter) are not ordered with each other on the A53 without it.
+    static void fence() {
+#if defined(__aarch64__)
+        asm volatile("dsb sy" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
+    }
 
     static std::string hex(uint64_t v) { char b[24]; std::snprintf(b, sizeof(b), "%llx", (unsigned long long)v); return b; }
 
