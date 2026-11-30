@@ -174,6 +174,43 @@ The last run (`output/race-reported-mailbox/`) gave these results:
 Mac wins almost every race this way, because its contestant talks to the exchange over loopback and the board's link adds about
 500 µs. That result measures the network, not the engines.
 
+### 4b. Variant: a second CPU on Ethernet to the Mac
+
+Use this to race a second CPU machine (Laptop 2), cabled to the Mac's exchange, alongside the board. These are the changes from
+step 4:
+
+**1. Network.** The board already uses one Mac Ethernet port (`en11`, `192.168.10.x`). Either:
+* **(recommended) one switch:** Mac, board and laptop all on it, all in `192.168.10.x` (e.g. laptop `192.168.10.3`). Every remote
+  contestant then has the same kind of path to the exchange, which an arrival race needs.
+* **or a second USB-Ethernet adapter** on the Mac, on its own subnet: Mac `10.0.0.1`, laptop `10.0.0.2`, mask `255.255.255.0`, no
+  gateway. Fine for judging on engine time; for an arrival race the two links can differ.
+
+Check from the laptop: `ping <mac-ip-on-that-link>`. If the laptop can't connect, allow `exchange` in the macOS firewall.
+
+**2. Commands.**
+```bash
+# Mac: the exchange. WAIT=4 adds the laptop as a fourth contestant
+# (or keep WAIT=3 and leave out the Mac's own contestant)
+EX_FLAGS="--judge reported --tie-ns 42" WAIT=4 DUR=60 SNIPE_MS=0 matching-engine/scripts/serve.sh
+
+# Laptop 2 (Linux: add the tuning flags; macOS: leave out FLAGS)
+EXCHANGE=<mac-ip-on-that-link>:9000 NAME=laptop2 FLAGS="--core 2 --busy-poll 50 --kernel-ts --mlock" \
+    cpu-stoikov/scripts/contestant.sh
+```
+The board commands are the same as in step 4.
+
+**3. Judging on engine time (`--judge reported`) barely changes.** The Ethernet hop isn't counted; the laptop competes on its
+compute time. The one setting to revisit is `--tie-ns`: 42 matches the Mac's 41.7 ns clock tick. If the Mac's contestant isn't
+racing and the laptop runs Linux (much finer clock), use `--tie-ns 0`.
+
+**4. Judging on arrival becomes meaningful.** Drop the Mac's own contestant (`WAIT=3` with laptop, fabric and ARM, and no
+`EX_FLAGS`). Every contestant is then off the exchange machine, so the race compares real network paths and is no longer a
+loopback-vs-cable mismatch. Before trusting the result:
+* Use the one-switch layout, so the paths are equivalent.
+* Run two identical CPU contestants on that same layout first ([TWO_CPU_TEST.md](TWO_CPU_TEST.md)). They should split about
+  50/50; if they don't, the network is biased.
+* Expect the board's socket path (about 50 µs to send, error log) to matter more than its 44 ns engine.
+
 ### 5. Handicap demo (Mac only, no board needed)
 
 ```bash
