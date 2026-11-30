@@ -38,7 +38,12 @@
     session \textbf{A} (KV260 bring-up, HLS, bitstream; \code{quant-fall-2026-6d}; sections~\ref{sec:goal}--\ref{sec:results}) and
     session \textbf{B} (plans, matching engine, CPU contestant, tests, board software; \code{quant-fall-2026-7b}; section~\ref{sec:sessionb}).
   \item[Status when written.] HLS passes; the first complete bitstream failed timing at 300\,MHz (E6). After the cycle-counter fix,
-    run~5 \textbf{meets timing at 300\,MHz} and the overlay is built. The board is not yet running the fabric. Items marked
+    run~5 \textbf{meets timing at 300\,MHz} and the overlay is built; co-simulation passes. On the board, the overlay loads and the FIFO
+    and cycle counter answer, but two problems showed up: the firmware cannot make 300\,MHz (E9), and the engine held its answers (E10).
+    After the rebuild at 250\,MHz with a flushable pipeline, \textbf{the fabric is bit-exact on the board (0 / 100,000) and the
+    engine latency is a fixed 11 cycles (44\,ns, zero jitter)}. A check race (CPU and exchange on one Mac) runs end to end. With races
+    judged on self-reported engine time (network removed), the \textbf{fabric beats the board's ARM on every update} and the Mac CPU beats
+    or ties the fabric. The fair end-to-end races still need a switch and a second machine. Items marked
     \pending{} are updated when that work finishes.
 \end{description}
 
@@ -101,7 +106,9 @@ Serial & FTDI quad UART/JTAG: \code{/dev/cu.usbserial-XFL13IVOP3OC0..3} & presen
 10 & \code{run_vivado.sh bitstream}, five times & block design $\to$ implementation $\to$ bitstream; the Tcl had never been run
   & E3, E4, E5 fixed one by one; run~4 completed but failed timing (E6); run~5 with the fix meets timing (WNS $+0.030$\,ns)\\
 11 & Exported the 2k-vector set (\code{export_fpga_vectors.py --max-vectors 2000}) & input for C/RTL co-simulation & \code{output/fpga_vectors_2k/} written\\
-12 & Co-simulation: \pending & it rebuilds the same HLS project the bitstream reads its IP from, so it waits for the bitstream & \\
+12 & \code{run_vivado.sh cosim} on the 2k vectors & checks the synthesized RTL against the C model; it rebuilds the HLS project the
+  bitstream reads its IP from, so it ran after the bitstream and after session B's integration run
+  & \textbf{Pass}, 2,000 book updates (3,025 packets), 0 mismatches; RTL latency min 11 / avg 11 / max 12 cycles, interval 1--2 (section~\ref{sec:results})\\
 \bottomrule
 \end{longtable}
 
@@ -307,9 +314,217 @@ overlay written to /w/fpga/vivado/overlay (CLK_KHZ 299997, FIFO 0xA0000000, prob
         \code{bash -c} command line contains that same string, so \code{pgrep} always matched itself and the loop could never end.
         It was replaced with \code{ps -eo cmd | grep -q "^bash [i]nstall.sh"}: anchored, and the bracket stops grep matching itself.
     \end{itemize}
-  \item \textbf{Fix:} none needed on the board; wait. For future board setups, run
-    \code{sudo systemctl disable --now unattended-upgrades} (or let it finish) \emph{before} Kria-PYNQ's \code{install.sh}.
-  \item \textbf{Status:} \pending.
+  \item \textbf{It was not going to finish on its own.} After 36 minutes, \code{ps} showed \code{unattended-upgrade} at 100\% CPU the whole
+    time (CPU time 36:33 of 36:38 elapsed, state \code{RNl}). No \code{dpkg} process existed and no package had been unpacked: it was
+    stuck computing the upgrade set (its open files were the apt package lists), still logging \code{SIGTERM received, will stop} and never
+    stopping. Meanwhile \code{systemctl} had already marked the service \code{failed}, and the installer kept looping on
+    \code{Waiting for Ubuntu unattended upgrades to finish} because pid 3413 still held \code{/var/lib/dpkg/lock-frontend} and
+    \code{/var/lib/dpkg/lock}.
+  \item \textbf{Fix:} confirmed no \code{dpkg} was running, then \code{sudo kill -9 3413}. A kill before any \code{dpkg} step cannot leave
+    packages half-installed, and \code{sudo dpkg --audit} reported nothing. Within 20\,s the installer took the lock and started
+    \code{apt-get update} (\code{Get:7 http://ppa.launchpad.net/ubuntu-xilinx/updates/ubuntu jammy/main arm64 Packages}).
+  \item \textbf{For future board setups:} run \code{sudo systemctl disable --now unattended-upgrades} \emph{before} Kria-PYNQ's
+    \code{install.sh}, and if the lock is still held, check with \code{ps -o time} whether the holder is actually progressing.
+  \item \textbf{Status:} installer running again (\pending).
+\end{itemize}
+
+\textbf{Recurrence and decision.} About two hours later, \code{unattended-upgrade --download-only} (pid 28627) was again at 100\% CPU
+(18:38 of CPU time in 18:41). It was killed the same way (no \code{dpkg} running; \code{dpkg --audit} clean). \textbf{Decision:} disable
+automatic upgrades on the board for the rest of the project, because a core spinning at 100\% would distort the ARM and fabric latency
+benchmarks: \code{sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer}. To undo it, run
+\code{systemctl enable --now} with the same three units.
+
+\subsection*{E8. Kria-PYNQ installer stopped at the notebooks step (network)}
+\addcontentsline{toc}{subsection}{E8. Kria-PYNQ installer stopped (network)}
+\begin{itemize}
+  \item \textbf{Seen} (\code{~/pynq-install.log}, about 20:39):
+\begin{lstlisting}
+WARNING: Retrying (Retry(total=0, ...)) after connection broken by 'NewConnectionError(... Network is unreachable)'
+ERROR: Could not find a version that satisfies the requirement pynq_helloworld (from versions: none)
+ERROR: No matching distribution found for pynq_helloworld
+\end{lstlisting}
+  \item \textbf{Cause:} the board's only route to the internet is NAT through the Mac. When the Mac's network dropped briefly (the
+    laptop was closed around then), \code{pip} could not reach PyPI, and \code{install.sh} (\code{set -e}) stopped.
+  \item \textbf{Impact:} none for this project. Everything we need was already installed: \code{Successfully installed pynq-3.0.1},
+    and \code{import pynq} works in \code{/usr/local/share/pynq-venv}. Only the steps after that are missing: the example notebooks,
+    \code{pynq_helloworld}, DPU, Jupyter service and OpenCV.
+  \item \textbf{Decision:} do not rerun the installer; \code{load_overlay.py} needs only \code{pynq}.
+\end{itemize}
+
+\subsection*{E9. The PL clock on Kria Ubuntu cannot be 300\,MHz}
+\addcontentsline{toc}{subsection}{E9. PL clock cannot be 300 MHz on Kria Ubuntu}
+\begin{itemize}
+  \item \textbf{Seen:} \code{load_overlay.py} loaded the overlay and found the FIFO and the cycle counter, but reported
+    \code{PL clock 0: 199.998 MHz}, while the bitstream's cycle counter reports \code{CLK_KHZ = 299997}. Measuring the counter against the
+    ARM clock over 0.5\,s gave \textbf{200.002\,MHz}, so the fabric really ran at 200. Asking PYNQ for 300:
+\begin{lstlisting}
+UserWarning: Setting frequency to the closest possible value 333.33MHz.
+after setting 300: Clocks says 333.330 MHz, counter measures 333.335 MHz
+\end{lstlisting}
+    333\,MHz is \emph{above} the frequency the design closed timing at. It was set back to 200\,MHz within seconds; nothing was run at 333.
+  \item \textbf{Cause:} on Kria, the PS (and its PLLs) is configured by the boot firmware, not by our bitstream. PYNQ downloads only the
+    PL and then picks dividers on the PLL that PL0 already uses. Register readout (\code{CRL_APB}, \code{FD1A0000}):
+\begin{lstlisting}
+IOPLL_CTRL=0x00013c00 fbdiv=60 div2=1 -> 999.990 MHz     RPLL -> 1083.322 MHz
+APLL -> 1333.320 MHz   DPLL -> 1066.656 MHz   VPLL -> 766.659 MHz
+PL0_REF_CTRL=0x01010500 srcsel=0 (IOPLL) div0=5 div1=1 -> 200 MHz
+\end{lstlisting}
+    From 1000\,MHz the integer dividers give 333.3, 250 or 200\,MHz. Vivado's 299.997\,MHz assumed its own PS setup (IOPLL $\approx$
+    1500\,MHz divided by 5), which the board never uses. No other PLL divides down to 300 either.
+  \item \textbf{Decision:} rebuild at \textbf{250\,MHz} (\code{set pl_mhz 250} in \code{kv260_bd.tcl}). It is the fastest clock the
+    firmware can make that is still below the timing-closed frequency. Changing the IOPLL itself would also change the UART, Ethernet and
+    SD clocks, which is not worth the risk. HLS still synthesizes for 3.333\,ns, which leaves margin at 4\,ns.
+  \item \textbf{Consequence for the report:} the engine latency in ns rises: 10 cycles is 40\,ns at 250\,MHz, against 33.3\,ns at 300.
+    The cycle counts are unchanged.
+\end{itemize}
+
+\subsection*{E10. The engine kept its answers until more packets arrived (stall pipeline)}
+\addcontentsline{toc}{subsection}{E10. Engine held answers: stall pipeline}
+\begin{itemize}
+  \item \textbf{Seen:} \code{sudo ./board_contestant --engine pl --selftest fpga_vectors} $\to$
+    \code{board_contestant: quote engine did not answer a config packet}.
+  \item \textbf{Diagnosis, step by step, on the board with PYNQ \texttt{MMIO}:}
+    \begin{enumerate}
+      \item One PARAM packet: \code{ISR=0x8200000} (TC, TFPE) and \code{TDFV} back to 508, so all 8 words left the transmit FIFO.
+        \code{RDFO=0}, so no answer came back.
+      \item BOOK packets: the probe's \code{COUNT} stayed 0, so no result left the engine.
+      \item Netlist and \code{.hwh} checks: TKEEP, TLAST, TVALID and TREADY wired end to end; the engine sets \code{keep=-1}; all blocks
+        on \code{pl_clk0} and one reset; FIFO \code{C_USE_RX_DATA=1}, store-and-forward. No wiring fault.
+      \item 20 packets sent without reading any answer: the first answer appeared only after about 9 packets had gone in since the overlay
+        loaded. From then on, each new packet pushed out exactly one old answer (\code{RDFO} 4, 8, 12, \ldots, 76 words).
+    \end{enumerate}
+  \item \textbf{Cause:} \code{quote_engine} is \code{ap_ctrl_none} with \code{#pragma HLS PIPELINE II=1}. That is Vitis HLS's default
+    \emph{stall} pipeline, which advances only when a new input arrives. With no new input, the packets inside the pipeline stay
+    there. The C model, csim and cosim all stream packets back to back, so none of them could show this. (The cosim max latency of 12 and
+    interval of 2 are probably a side effect of the same thing.)
+  \item \textbf{Fix:} \code{#pragma HLS PIPELINE II=1 style=flp} (flushable pipeline: drains in-flight packets when the input is empty).
+  \item \textbf{Checked:} the rebuild passes: csim 0 mismatches; csynth 10 cycles, II = 1, pipeline type \code{yes(flp)}; post-route
+    \code{WNS: 0.484200 ns at 249.997498 MHz}; cosim Pass, 0 mismatches. On the board:
+\begin{lstlisting}
+fpga (AXI-Stream FIFO): 100000 book updates, 0 mismatches, 0 packing differences
+cycle counter at 249997 kHz: 100000 BOOK packets, engine latency min 11 max 11 mean 11.00 cycles (44.00 ns)
+histogram (cycles: packets): 11: 100000
+\end{lstlisting}
+  \item \textbf{Clock check after the rebuild:} \code{Clocks.fclk0_mhz = 250} gives 249.998\,MHz. The counter measured against the ARM
+    clock reads 249.51--249.64\,MHz over 0.5--2\,s windows, within 0.15\% of that. The first reading straight after the switch was
+    242.1\,MHz, a transient. The residual 0.15\% is unexplained; Python timing overhead is the likely cause, and it does not affect cycle
+    counts. Note that \code{load_overlay.py} still sets 200\,MHz from the \code{.hwh}; set 250\,MHz after loading the overlay (to do:
+    make \code{load_overlay.py} set \code{Clocks.fclk0_mhz} from the probe's \code{CLK_KHZ}).
+\end{itemize}
+
+\subsection*{E11. \texttt{matching-engine/} disappeared from the working tree}
+\addcontentsline{toc}{subsection}{E11. matching-engine/ disappeared from the working tree}
+\begin{itemize}
+  \item \textbf{Seen} (about 15:26 local, 29 Nov): \code{make -C fpga/board latency} failed with
+    \code{contestant.hpp:27:10: fatal error: 'net.hpp' file not found}. \code{git status} showed all 30 tracked files under
+    \code{matching-engine/} as deleted, and the directory was in \code{output/matching-engine/} instead. \code{output/} is gitignored.
+  \item \textbf{Checked:} \code{git archive HEAD matching-engine} compared with \code{output/matching-engine} using \code{diff -rq}:
+    identical apart from \code{build/}. Nothing was lost; \code{git checkout -- matching-engine} restores it exactly.
+  \item \textbf{Cause:} unknown. Neither Claude session moved it, so it was most likely done by hand or by a tool outside these sessions.
+  \item \textbf{Fix:} session B moved it back with \code{mv}, keeping \code{build/}. \code{git status} is clean for \code{matching-engine/},
+    \code{make -C matching-engine test} passes, and \code{make -C fpga/board latency} builds again.
+\end{itemize}
+
+\subsection*{E12. The check race was decided by the network, not the engine}
+\addcontentsline{toc}{subsection}{E12. Check race decided by the network}
+\begin{itemize}
+  \item \textbf{Seen} (\code{output/race-cpu-vs-fpga-check}, 60\,s): the CPU took all 1,202 stale quotes. The CPU contestant ran on the
+    exchange machine (loopback; median \code{network_ns} 77\us). The FPGA went over the Mac's USB-Ethernet adapter (\code{en11}):
+    \code{ping 192.168.10.2} min/avg/max 0.665/1.006/1.697\,ms, median \code{network_ns} 510\us.
+  \item \textbf{Cause:} topology. The board's own time was p50 41\us{} (socket in 19.7\us, out 20.9\us) and the Mac's 6.7\us; even with
+    \emph{all} ARM time removed, the FPGA would be at $\sim$515\us{} against 84\us. (Found by session B.)
+  \item \textbf{Fix:} (1) for this demo, judge on self-reported engine time so the network drops out (Decision below, done);
+    (2) for an end-to-end race, both contestants off the exchange machine on the same switch, with a faster board link (not done).
+\end{itemize}
+
+\subsection*{E13. The Mac's clock is too coarse to time \texttt{quote\_core} per message}
+\addcontentsline{toc}{subsection}{E13. Mac clock too coarse for per-message compute time}
+\begin{itemize}
+  \item \textbf{Seen:} per-message \code{compute_ns} on the Mac is p50 0, p90 41\,ns. \code{CLOCK_UPTIME_RAW} ticks every 41.7\,ns
+    (24\,MHz) on Apple Silicon, and \code{quote_core} takes less than one tick. (Found by session B.)
+  \item \textbf{Consequence:} percentiles are meaningless; only the mean is unbiased. The bulk ``$\sim$2\,ns per call'' figure is
+    throughput (independent calls overlap in the pipeline), not latency.
+  \item \textbf{Handled:} in the reported-time race, two engine times within \code{--tie-ns 42} count as a tie, so a Mac report of 0 or
+    42\,ns against the FPGA's 44\,ns is not scored as a win either way. A ``win'' for the Mac therefore means a full tick faster or more.
+    Linux (Laptop~2, the KV260) has nanosecond clocks and can use \code{--tie-ns 0}.
+  \item \textbf{Not fixed yet:} session B proposed a dependent-chain latency bench for the Mac.
+\end{itemize}
+
+\subsection*{Decision: \texttt{load\_overlay.py} sets the clock itself}
+\addcontentsline{toc}{subsection}{Decision: load\_overlay.py sets the clock}
+After E9, \code{load_overlay.py} reads \code{CLK_KHZ} from the cycle counter, asks PYNQ for that clock, and steps the request down if PYNQ
+rounds up, so it never runs the fabric above the timing-closed clock. It then times the counter against the ARM clock for 1\,s and
+fails if either the setting or the measurement is more than 1\% away from \code{CLK_KHZ}. On the board:
+\code{asked 249.997 MHz, set 249.998 MHz}, \code{cycle counter measures 250.024 MHz}, \code{OK}; \code{--selftest} still passes.
+
+\subsection*{Decision: split the ARM $\to$ fabric $\to$ ARM round trip into stages}
+\addcontentsline{toc}{subsection}{Decision: round-trip stage breakdown}
+\textbf{Why:} the bench measured only the two ends: the engine alone (11 cycles, 44\,ns) and the whole round trip seen by the ARM
+(p50 1.27\,\textmu s). Connor wanted to know how long the fabric path takes from the moment the ARM hands a packet over, not just the
+engine, i.e.\ where the other $\sim$1.2\,\textmu s goes.
+\textbf{What changed (session B):}
+\begin{itemize}
+  \item \code{fpga/probe/latency_probe.v}: two read-only registers, \code{LAST_TIN} (0x30) and \code{LAST_TOUT} (0x34) = the free-running
+    counter's low 32 bits at the last BOOK packet's input and output handshakes. They ride the existing 3-stage statistics pipeline,
+    so nothing new sits on a timing path; the engine's streams are still pure wires (0 cycles added). Testbench checks both registers
+    in every scenario (\code{make -C fpga/probe sim}); a deliberately broken \code{LAST_TIN} fails 4 checks, so the checks bite.
+  \item \code{board_contestant --latency-bench} (pl engine, single mode) now runs a second pass that reads the counter at each hand-off
+    on one clock: $c_0$ before writing; \code{tin}, \code{tout} from the probe; $c_s$ once the receive FIFO holds the answer; $c_1$ after
+    reading it. Stages: ARM$\to$fabric $=\mathrm{tin}-c_0$ (register writes, FIFO store-and-forward, 32$\to$256 bit converter); engine
+    $=\mathrm{tout}-\mathrm{tin}$; fabric$\to$ARM $=c_s-\mathrm{tout}$ (converter, receive FIFO, polling); ARM read $=c_1-c_s$.
+    A \code{dsb sy} separates accesses to the FIFO and the counter, which the A53 does not order with each other otherwise. The
+    first pass (and its CSV) is unchanged, so earlier numbers stay comparable. Output: \code{<csv>-stages.csv}.
+  \item Each counter read samples the counter when the request reaches the fabric, so a stage bounded by one includes about half a
+    register-read round trip; the bench prints that round trip (\code{read_rtt}) alongside.
+  \item Bitstream rebuilt with only this change: 250\,MHz and \code{style=flp} kept (E9, E10). The previous overlay is saved as
+    \code{output/logs/quote_engine_pre_stages.\{bit,hwh\}}.
+  \item \textbf{Result:} post-route WNS $+0.270$\,ns at 249.997\,MHz. On the board (old binary and overlay kept in
+    \code{\textasciitilde/race/backup_pre_stages/}): \code{load_overlay.py} OK; \code{--selftest} 100{,}000 updates, 0 mismatches,
+    engine 11 cycles min = max. Stage split over 100{,}000 messages, p50 (one counter read round trip = 34 cycles):
+    \begin{center}\begin{tabular}{lrrl}
+    \toprule
+    stage & cycles & ns & p99 cycles\\
+    \midrule
+    ARM $\to$ fabric (9 register writes, FIFO, 32$\to$256 converter) & 109 & 436 & 171\\
+    engine & 11 & 44 & 11\\
+    fabric $\to$ ARM sees it (converter, receive FIFO, polling) & 48 & 192 & 49\\
+    ARM reads the answer (length + 4 words) & 211 & 844 & 211\\
+    \midrule
+    total & 375 & 1500 & 439\\
+    \bottomrule
+    \end{tabular}\end{center}
+    The stages add up to 379 cycles against 375 measured end to end. The engine is 3\% of the round trip. The largest stage is
+    reading the answer back: 5 uncached AXI-Lite reads, about 42 cycles each, done one after another. The total is higher than the
+    first pass's 343 cycles because of the extra counter reads and barriers in this pass.
+\end{itemize}
+
+\subsection*{Decision: judge quote races on self-reported engine time (\texttt{--judge reported})}
+\addcontentsline{toc}{subsection}{Decision: judge on self-reported engine time}
+\textbf{Why:} Connor asked to leave the network out. Each contestant should count time from when the update reaches its engine to when
+the quote leaves it, report that itself, and be compared on that number with an equal delay added for everyone, rather than on whose
+order arrived first. E12 showed arrival order measures the cable, not the engine.
+\textbf{What changed (session A, \code{matching-engine/}):}
+\begin{itemize}
+  \item \code{include/judge.hpp}: \code{engine_ps(Timing)} = \code{compute_cycles}\,/\,\code{clk_khz} when the contestant has a cycle
+    counter (FPGA: the probe counts from the packet entering the engine to the answer leaving it, exact to the cycle), else
+    \code{compute_ns} (CPU: measured around \code{quote_core}). Note that the FPGA's \code{compute_ns} is the whole ARM$\leftrightarrow$fabric
+    round trip ($\sim$1.29\us{} in the check race), so the exchange uses the cycle count instead. No board change was needed.
+  \item \code{ReportedRaces}: for every market update, each contestant's first valid report is compared with every earlier one for the same
+    update (pairwise; up to 4 per update). Faster by more than \code{--tie-ns} wins, otherwise it is a tie.
+  \item \code{src/exchange.cpp}: \code{exchange run --judge arrival|reported [--tie-ns N]}, default \code{arrival} (unchanged behaviour).
+    With \code{reported}, the scoreboard's races and wins come from the Timing messages instead of arrival. The head-to-head is recorded
+    in both modes: summary and scoreboard JSON gain \code{timing.engine_ns}, \code{engine_min_ns}, \code{engine_jitter_ns}, and
+    \code{reported\{races, wins, ties, losses, win_pct\}}; \code{timing.csv} gains an \code{engine_ps} column.
+  \item \textbf{Equal delay:} comparing reported times is the same as giving every contestant an identical cable. Orders are still
+    filled in arrival order. Holding every order for a fixed window (5\,ms, longer than any real path) and releasing in reported-time
+    order was considered and rejected: it would make every quote 5\,ms stale against the replayed market and change the fills, while
+    deciding the same winner.
+  \item \textbf{Safeguards kept:} only reports that pass the existing join count (a contestant cannot claim less than the exchange saw
+    in total); stale-quote reactions are not scored (the board answers those in ARM software, not in the fabric).
+  \item \textbf{Tests:} 4 new unit tests in \code{tests/test_judge.cpp} (engine time from cycles or \code{compute_ns}; faster engine wins
+    regardless of arrival; ties within \code{tie_ps}; slot reuse after the ring). \code{make -C matching-engine test}: all pass.
+  \item \textbf{Validation:} 20\,s local runs, two identical CPU contestants, one with a 20\us{} handicap added after its decision.
+    Arrival: the handicapped one lost 180/180. Reported: 7 vs 10 wins, 154 ties. The handicap no longer decides anything.
 \end{itemize}
 
 \subsection*{Non-errors worth recording}
@@ -342,7 +557,33 @@ ARM program (aarch64, static), C-model self-test in Docker & 20,000 updates, 0 m
   \textbf{223\,ns}, p99 \textbf{415\,ns}, p99.9 687\,ns, max 240.7\us; \code{quote_core} alone \textbf{40.41\,ns} per message
   & \code{board_contestant --engine sw --latency-bench} $\to$ \code{~/race/kv260-arm-sw.csv}\\
 For comparison: Mac (M4 Max), C model in Docker & round trip p50 42\,ns, p99 85\,ns & \code{build_board.sh} self-test\\
-Co-simulation, fabric self-test, fabric latency & \pending & \\
+\textbf{C/RTL co-simulation} (xsim, Verilog) & \textbf{Pass}, 2,000 book updates (3,025 packets), \textbf{0 mismatches};
+  latency \textbf{min 11, avg 11, max 12} cycles; interval min 1, avg 1, max 2; 3,036 cycles in total.
+  The extra cycle over csynth's 10 is consistent with cosim counting the AXI-Stream interface register, which csynth leaves out.
+  The single 12-cycle transaction and the interval of 2 suggest one stalled transfer, which is likely a testbench artifact.
+  The on-board cycle counter decides whether min = max in hardware & \code{run_vivado.sh cosim}; \code{fpga/reports/cosim/}\\
+\textbf{Final build (flp pipeline, 250\,MHz)} & csynth 10 cycles, II = 1 (flp); post-route WNS \textbf{$+0.484$\,ns at 249.997\,MHz};
+  cosim Pass, 0 mismatches, 11/11/12 cycles & \code{run_vivado.sh hls, bitstream, cosim}\\
+\textbf{Fabric self-test on the KV260} & 100,000 book updates, \textbf{0 mismatches, 0 packing differences} & \code{board_contestant --engine pl --selftest}\\
+\textbf{Fabric engine latency (cycle counter)} & \textbf{11 cycles, min = max for all 100,000 packets: 44.0\,ns, 0 jitter}, both single and
+  in bursts of 16; per-message log agrees with \code{LAST_LAT} (0 disagreements) & \code{--latency-bench} (single and \code{--burst 16})\\
+\textbf{ARM $\leftrightarrow$ fabric round trip} & single: p50 1.27\us, p99 1.57\us, p99.9 1.72\us, max 56.0\us; burst 16: p50 1.08\us,
+  p99 1.09\us, max 4.73\us; in fabric cycles p50 343 (counter read pair of 62 cycles subtracted) & same\\
+ARM Cortex-A53 software, rerun with auto-upgrades off & 0 not bit-exact; p50 219\,ns, p99 360\,ns (was 415\,ns with the upgrade spinning),
+  p99.9 490\,ns; \code{quote_core} 40.87\,ns & \code{--engine sw --latency-bench}\\
+Mac M4 Max software (older CSV, see E11) & p50 below one 42\,ns tick, p99 42\,ns, p99.9 83\,ns & \code{make -C fpga/board latency}\\
+Summary table and plots & \code{fpga/reports/latency_table.md}; \code{output/latency/roundtrip_cdf.png}, \code{engine_cycles.png} & \code{latency_summary.py}\\
+\textbf{Check race, CPU vs FPGA (not a fair result)} & 60\,s of INTC at 10$\times$; exchange \emph{and} CPU contestant on the Mac
+  (loopback), FPGA contestant on the KV260 via the Mac's USB-Ethernet link. Stale quotes: CPU 1,202/1,202, FPGA 0. Reaction p50: CPU
+  73.7\us, FPGA 557\us. FPGA Timing reports: 1,554, 1 invalid, \code{compute_cycles} 11--11 at \code{clk_khz} 249997; network
+  p50 516\us, ARM socket in 20\us, out 21\us. \textbf{Shows the full path works}; the loss is the network setup, not the engine
+  & \code{serve.sh} + \code{contestant.sh} + \code{board_contestant --engine pl}; \code{output/race-cpu-vs-fpga-check/}\\
+\textbf{Reported-time race: Mac CPU vs FPGA fabric vs KV260 ARM software} & 60\,s of INTC at 10$\times$, \code{--judge reported --tie-ns 42},
+  no stale quotes, on the stage-split bitstream. Engine time: \textbf{FPGA 44\,ns min = max (0 jitter)}; ARM software min 110, p50 203,
+  p99 687, max 1,290\,ns; Mac p50 0 (below one tick), p99 125\,ns, max 2.9\us. Head-to-head over updates both quoted:
+  \textbf{fabric vs ARM on the same board: fabric faster 214/214 (100\%)}; Mac vs fabric: Mac faster 138 (69.0\%), tie 59 (29.5\%),
+  fabric faster 3 (1.5\%); Mac vs ARM: Mac 311/312. 0 invalid reports
+  & \code{exchange run --judge reported}; \code{output/race-reported-check/}\\
 \bottomrule
 \end{longtable}
 
@@ -508,6 +749,11 @@ Unit tests & matching engine 10, judge 10, hold 5, proto (offsets and 9 golden m
 \code{fpga/vivado/kv260_bd.tcl} & direct clock/reset wiring; \code{place_seg}, with the probe moved first & E3, E4\\
 \code{fpga/probe/latency_probe.v}, \code{tb_latency_probe.sv} & session B's 3-stage statistics pipeline, applied by session A, plus
   the clear of s0--s2 & E6\\
+\code{fpga/hls/quote_engine.cpp} & \code{#pragma HLS PIPELINE II=1 style=flp} & E10\\
+\code{fpga/vivado/kv260_bd.tcl} & \code{pl_mhz 250} & E9\\
+\code{fpga/board/load_overlay.py} & sets PL0 from \code{CLK_KHZ}, never above it, and checks it with the counter & E9\\
+\code{matching-engine/include/judge.hpp}, \code{src/exchange.cpp}, \code{tests/test_judge.cpp} & \code{--judge reported}: engine-time
+  head-to-head, new summary fields, \code{engine_ps} in \code{timing.csv}, 4 tests & E12, E13\\
 \code{error-log/lab_report.tex} (new) & this report & \\
 \bottomrule
 \end{longtable}
@@ -521,7 +767,8 @@ Generated, not committed: \code{output/logs/} (HLS and bitstream logs, run-4 tim
 \begin{enumerate}
   \item Copy \code{overlay/quote_engine.{bit,hwh}} (run~5, timing met) to the board.
   \item Commit (waiting for Connor): session B's turn-h work (integration already green), then session A's changes.
-  \item Co-simulation on the 2k vectors: the RTL latency must equal 10 cycles.
+  \item Co-simulation: done (Pass, 0 mismatches, 11--12 cycles). On the board, compare the probe's min/max with this: the
+    ``fixed latency, zero jitter'' claim needs min = max in hardware.
   \item PYNQ finishes $\to$ \code{sudo -E python3 load_overlay.py overlay/quote_engine.bit} $\to$ \code{board_contestant --engine pl --selftest}.
     This is the first test of the AXI-Stream FIFO register protocol on real hardware.
   \item \code{--latency-bench} on the fabric (single and burst 16) $\to$ \code{latency_summary.py} $\to$ latency table and plots.
@@ -531,6 +778,12 @@ Generated, not committed: \code{output/logs/} (HLS and bitstream logs, run-4 tim
   \item Framing for the presentation (session B, finding a1): the KV260's network path is PS Linux $\to$ MMIO $\to$ PL, so the FPGA
     will probably lose end to end. The results to present are the fixed engine latency (zero jitter) and the ``equivalent \textmu s''
     from the C2 sweep.
+  \item Engine-time races (\code{--judge reported}): rerun Mac vs fabric with Laptop~2 on Linux (\code{--tie-ns 0}). An x86 CPU at
+    $\sim$5\,GHz will probably still beat the fabric's 44\,ns on \code{quote_core}, which is about 20 integer operations. The fabric's
+    claims are zero jitter and that it beats the A53 it shares a board with. A shorter HLS pipeline (latency target 3--5 cycles) is the
+    lever if the fabric should win outright.
+  \item Session B is building a direct AXI mailbox on \code{HPM1_FPD} (\code{fpga/mailbox}) to shorten the 1.3\us{} ARM$\leftrightarrow$fabric
+    round trip; it keeps sending \code{compute_cycles}, so \code{--judge reported} works unchanged. \pending
   \item Before the demo: decide whether to keep passwordless sudo on the board, and re-run the Mac NAT commands after any reboot.
 \end{enumerate}
 

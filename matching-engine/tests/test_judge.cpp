@@ -150,9 +150,53 @@ void reaction_without_latency_cannot_be_joined() {
     CHECK(f.j.join(1, *f.a, timing(s, 1)).status == TimingStatus::UNMATCHED);
 }
 
+void engine_time_from_cycles_or_compute_ns() {
+    proto::Timing fpga = timing(1, 1290);
+    fpga.compute_ns = 1290;                               // ARM <-> fabric round trip: not the engine time
+    fpga.compute_cycles = 11;
+    fpga.clk_khz = 249997;
+    CHECK(judge::engine_ps(fpga) == 44001);               // 11 cycles at 249.997 MHz = 44.0005 ns
+    proto::Timing cpu = timing(1, 6000);
+    cpu.compute_ns = 42;
+    CHECK(judge::engine_ps(cpu) == 42000);
+}
+
+void reported_race_faster_engine_wins_regardless_of_arrival() {
+    judge::ReportedRaces r;
+    judge::ReportedOutcome o[judge::ReportedRaces::PER_SEQ];
+    CHECK(r.add(2, 7, 44001, o) == 0);                    // first report: nothing to compare yet
+    CHECK(r.add(1, 7, 42000, o) == 1);                    // arrives later, but its engine was faster
+    CHECK(o[0].other == 2 && o[0].result == 1);
+    CHECK(r.add(1, 7, 1, o) == 0);                        // a second report for the same update is ignored
+    CHECK(r.add(3, 7, 50000, o) == 2);                    // a third contestant is compared with both
+    CHECK(o[0].other == 2 && o[0].result == -1 && o[1].other == 1 && o[1].result == -1);
+    CHECK(r.add(1, 8, 5, o) == 0);                        // different update: separate race
+    CHECK(r.add(0, 9, 5, o) == 0 && r.add(1, 0, 5, o) == 0);
+}
+
+void reported_race_ties_within_tie_ps() {
+    judge::ReportedRaces r(2000);                         // 2 ns
+    judge::ReportedOutcome o[judge::ReportedRaces::PER_SEQ];
+    r.add(1, 3, 44001, o);
+    CHECK(r.add(2, 3, 42001, o) == 1 && o[0].result == 0);   // exactly 2 ns apart: tie
+    r.add(1, 4, 44001, o);
+    CHECK(r.add(2, 4, 42000, o) == 1 && o[0].result == 1);   // 2.001 ns faster: win
+}
+
+void reported_race_slot_reused_after_ring() {
+    judge::ReportedRaces r;
+    judge::ReportedOutcome o[judge::ReportedRaces::PER_SEQ];
+    r.add(1, 5, 10, o);
+    CHECK(r.add(2, 5 + judge::RING, 20, o) == 0);         // same slot, newer update: old report dropped
+}
+
 }  // namespace
 
 int main() {
+    RUN(engine_time_from_cycles_or_compute_ns);
+    RUN(reported_race_faster_engine_wins_regardless_of_arrival);
+    RUN(reported_race_ties_within_tie_ps);
+    RUN(reported_race_slot_reused_after_ring);
     RUN(earliest_arrival_wins_quote_race);
     RUN(only_first_message_counts);
     RUN(third_reactor_joins_without_rescoring);

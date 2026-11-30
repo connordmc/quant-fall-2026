@@ -5,6 +5,8 @@
 //                   [--http 8080 [--ui ui/scoreboard.html]]     live scoreboard at http://localhost:8080
 //                   [--kernel-ts] [--busy-poll US] [--rt PRIO] [--mlock]   Linux latency tuning
 //                   [--snipe-every-ms 50 [--snipe-ttl-ms 20] [--snipe-qty 100]]  stale-quote race
+//                   [--judge arrival|reported [--tie-ns 0]]   who wins a quote race: the first order to arrive
+//                                (default), or the faster self-reported engine time (judge.hpp, ReportedRaces)
 //   exchange verify --messages <file>          replay with no contestants; compare our top of book
 //                                              with LOBSTER's after every message
 //   exchange bench  --messages <file> [--reps 5]  matching-engine throughput and per-message latency
@@ -50,6 +52,8 @@ struct Args {
     int busy_poll = 50, rt = 0;
     double snipe_ms = 0, snipe_ttl_ms = 20;  // stale-quote race: mean interval (0 = off) and lifetime
     int snipe_qty = 100;
+    std::string judge = "arrival";  // quote races: "arrival" (first order wins) or "reported" (faster engine wins)
+    double tie_ns = 0;              // reported: engine times this close are a tie
 };
 
 Args parse_args(int argc, char** argv) {
@@ -82,9 +86,12 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--snipe-ttl-ms") a.snipe_ttl_ms = std::atof(v().c_str());
         else if (k == "--snipe-qty") a.snipe_qty = std::atoi(v().c_str());
         else if (k == "--ui") a.ui = v();
+        else if (k == "--judge") a.judge = v();
+        else if (k == "--tie-ns") a.tie_ns = std::atof(v().c_str());
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); std::exit(2); }
     }
     if (a.messages.empty()) { std::fprintf(stderr, "--messages is required\n"); std::exit(2); }
+    if (a.judge != "arrival" && a.judge != "reported") { std::fprintf(stderr, "--judge must be arrival or reported\n"); std::exit(2); }
     return a;
 }
 
@@ -282,6 +289,9 @@ struct Contestant {
     util::Histogram t_in, t_compute, t_out, t_total, t_network;
     uint64_t timing_n = 0, timing_invalid = 0, timing_unmatched = 0;
     uint32_t compute_cycles_min = 0, compute_cycles_max = 0, clk_khz = 0;
+    // engine-only time (judge::engine_ps) and the head-to-head on it, kept in both judging modes
+    util::Histogram t_engine;
+    uint64_t rep_races = 0, rep_wins = 0, rep_ties = 0;
 };
 
 inline int disp_bin(uint64_t d) {
@@ -321,7 +331,7 @@ public:
         if (!a.timing_log.empty()) {
             tlog_ = std::fopen(a.timing_log.c_str(), "w");
             if (tlog_) std::fprintf(tlog_, "contestant,name,trigger_seq,kind,first,exch_reaction_ns,in_ns,compute_ns,out_ns,total_ns,"
-                                           "network_ns,compute_cycles,clk_khz,valid\n");
+                                           "network_ns,compute_cycles,clk_khz,valid,engine_ps\n");
         }
     }
 
@@ -335,6 +345,9 @@ public:
     int run() {
         std::printf("exchange: %zu messages loaded, replay from %s (row %zu), port %d, speed %.2fx, duration %.0fs\n",
                     msgs_.size(), hms(msgs_[start_idx_].ts_ns).c_str(), start_idx_, args_.port, args_.speed, args_.duration);
+        if (reported_mode_)
+            std::printf("exchange: quote races judged on self-reported engine time (tie within %.1f ns), not on arrival\n",
+                        args_.tie_ns);
         if (args_.wait) std::printf("exchange: waiting for %d contestants...\n", args_.wait);
         std::fflush(stdout);
         if (util::pin_to_core(args_.core)) std::printf("exchange: pinned to core %d\n", args_.core);
@@ -473,9 +486,10 @@ private:
         if (j.status == judge::TimingStatus::UNMATCHED) { ++c.timing_unmatched; return; }
         const bool valid = j.status == judge::TimingStatus::OK;
         if (tlog_)
-            std::fprintf(tlog_, "%u,%s,%u,%s,%d,%llu,%u,%u,%u,%u,%lld,%u,%u,%d\n", c.id, c.name.c_str(), m.trigger_seq,
+            std::fprintf(tlog_, "%u,%s,%u,%s,%d,%llu,%u,%u,%u,%u,%lld,%u,%u,%d,%llu\n", c.id, c.name.c_str(), m.trigger_seq,
                          j.flash ? "flash" : "quote", int(j.first), (unsigned long long)j.reaction_ns, m.in_ns, m.compute_ns,
-                         m.out_ns, m.total_ns, (long long)j.network_ns, m.compute_cycles, m.clk_khz, int(valid));
+                         m.out_ns, m.total_ns, (long long)j.network_ns, m.compute_cycles, m.clk_khz, int(valid),
+                         (unsigned long long)judge::engine_ps(m));
         if (!valid) { ++c.timing_invalid; return; }
         ++c.timing_n;
         c.t_in.add(m.in_ns);
@@ -488,6 +502,37 @@ private:
             c.compute_cycles_max = std::max(c.compute_cycles_max, m.compute_cycles);
             c.clk_khz = m.clk_khz;
         }
+        if (!j.flash) reported_race(c, m);
+    }
+
+    // Engine-time head-to-head for one market update (judge.hpp, ReportedRaces). Always recorded; with
+    // --judge reported it is also what the race wins on the scoreboard count.
+    void reported_race(Contestant& c, const Timing& m) {
+        const uint64_t ps = judge::engine_ps(m);
+        c.t_engine.add((ps + 500) / 1000);
+        judge::ReportedOutcome o[judge::ReportedRaces::PER_SEQ];
+        const int n = reported_.add(c.id, m.trigger_seq, ps, o);
+        for (int i = 0; i < n; ++i) {
+            Contestant& other = contestants_[o[i].other - 1];
+            ++c.rep_races;
+            ++other.rep_races;
+            if (o[i].result == 0) { ++c.rep_ties; ++other.rep_ties; }
+            Contestant& w = o[i].result > 0 ? c : other;
+            if (o[i].result != 0) ++w.rep_wins;
+            if (!reported_mode_) continue;
+            ++c.races;
+            ++other.races;
+            if (o[i].result != 0) count_win(w);
+        }
+    }
+
+    void count_win(Contestant& f) {
+        ++f.wins;
+        // rolling window of the last RECENT race winners
+        if (recent_n_ == RECENT) { --contestants_[recent_[recent_i_] - 1].recent_wins; } else ++recent_n_;
+        recent_[recent_i_] = uint8_t(f.id);
+        recent_i_ = (recent_i_ + 1) % RECENT;
+        ++f.recent_wins;
     }
 
     // JSON fragment for one contestant's self-reported stages (scoreboard and summary).
@@ -508,8 +553,16 @@ private:
                                     "\"compute_cycles_max\": %u, \"clk_khz\": %u, ",
                       (unsigned long long)c.timing_n, (unsigned long long)c.timing_invalid, (unsigned long long)c.timing_unmatched,
                       c.compute_cycles_min, c.compute_cycles_max, c.clk_khz);
+        char r[320];
+        std::snprintf(r, sizeof(r), ", \"engine_min_ns\": %llu, \"engine_jitter_ns\": %llu, \"reported\": {\"races\": %llu, "
+                                    "\"wins\": %llu, \"ties\": %llu, \"losses\": %llu, \"win_pct\": %.1f}",
+                      (unsigned long long)c.t_engine.min(), (unsigned long long)(c.t_engine.max() - c.t_engine.min()),
+                      (unsigned long long)c.rep_races, (unsigned long long)c.rep_wins, (unsigned long long)c.rep_ties,
+                      (unsigned long long)(c.rep_races - c.rep_wins - c.rep_ties),
+                      c.rep_races ? 100.0 * double(c.rep_wins) / double(c.rep_races) : 0.0);
         return std::string(b) + stage("network_ns", c.t_network) + ", " + stage("in_ns", c.t_in) + ", " +
-               stage("compute_ns", c.t_compute) + ", " + stage("out_ns", c.t_out) + ", " + stage("total_ns", c.t_total) + "}";
+               stage("compute_ns", c.t_compute) + ", " + stage("out_ns", c.t_out) + ", " + stage("total_ns", c.t_total) + ", " +
+               stage("engine_ns", c.t_engine) + r + "}";
     }
 
     // Latency and race bookkeeping for the first message a contestant sends in reaction to a Tob or
@@ -532,15 +585,11 @@ private:
             c.lat_slot[c.slot].add(r.latency_ns);
             ++c.disp[disp_bin(r.latency_ns)];
         }
+        if (reported_mode_) return;                // races are scored from Timing messages instead (reported_race)
         if (r.new_race_winner) {
             auto& f = contestants_[r.new_race_winner - 1];
             ++f.races;
-            ++f.wins;
-            // rolling window of the last RECENT race winners
-            if (recent_n_ == RECENT) { --contestants_[recent_[recent_i_] - 1].recent_wins; } else ++recent_n_;
-            recent_[recent_i_] = uint8_t(r.new_race_winner);
-            recent_i_ = (recent_i_ + 1) % RECENT;
-            ++f.recent_wins;
+            count_win(f);
         }
         if (r.in_race) ++c.races;
     }
@@ -727,6 +776,8 @@ private:
             c.t_in.reset(); c.t_compute.reset(); c.t_out.reset(); c.t_total.reset(); c.t_network.reset();
             c.timing_n = c.timing_invalid = c.timing_unmatched = 0;
             c.compute_cycles_min = c.compute_cycles_max = 0;
+            c.t_engine.reset();
+            c.rep_races = c.rep_wins = c.rep_ties = 0;
         }
         recent_n_ = recent_i_ = 0;
         snipe_n_ = snipe_i_ = 0;
@@ -746,12 +797,12 @@ private:
         std::snprintf(b, sizeof(b),
                       "{\"t\": %.3f, \"started\": %s, \"finished\": %s, \"waiting_for\": %d, \"symbol\": \"%s\", \"speed\": %.2f, "
                       "\"replay\": \"%s\", \"seq\": %u, \"bid\": %u, \"bid_qty\": %u, \"ask\": %u, \"ask_qty\": %u, "
-                      "\"recent_races\": %d, \"hist_lo_ns\": 100, \"bins_per_decade\": 10, \"mode\": \"%s\", "
+                      "\"recent_races\": %d, \"hist_lo_ns\": 100, \"bins_per_decade\": 10, \"mode\": \"%s\", \"judge\": \"%s\", "
                       "\"snipes\": {\"posted\": %llu, \"taken\": %llu, \"expired\": %llu, \"recent\": %d}, \"contestants\": [",
                       el, started ? "true" : "false", finished_ ? "true" : "false",
                       started ? 0 : args_.wait - int(contestants_.size()), symbol_.c_str(), args_.speed,
                       hms(lob_ts).c_str(), judge_.seq(), last_.bid, last_.bid_qty, last_.ask, last_.ask_qty, recent_n_,
-                      snipe_mode ? "snipe" : "quote", (unsigned long long)flash_sent_, (unsigned long long)flash_taken_,
+                      snipe_mode ? "snipe" : "quote", args_.judge.c_str(), (unsigned long long)flash_sent_, (unsigned long long)flash_taken_,
                       (unsigned long long)flash_expired_, snipe_n_);
         s += b;
         const double mid = (double(last_.bid) + double(last_.ask)) / 2.0;
@@ -792,7 +843,7 @@ private:
     }
 
     void summary(double el, size_t replayed) {
-        std::string s = "{\"wall_s\": " + std::to_string(el) + ", \"history_messages\": " + std::to_string(replayed) +
+        std::string s = "{\"judge\": \"" + args_.judge + "\", \"tie_ns\": " + std::to_string(args_.tie_ns) + ", \"wall_s\": " + std::to_string(el) + ", \"history_messages\": " + std::to_string(replayed) +
                         ", \"tob_updates\": " + std::to_string(judge_.seq()) + ", \"stale_quotes_posted\": " + std::to_string(flash_sent_) +
                         ", \"stale_quotes_taken\": " + std::to_string(flash_taken_) +
                         ", \"stale_quotes_expired\": " + std::to_string(flash_expired_) + ", \"contestants\": [";
@@ -841,6 +892,8 @@ private:
     size_t start_idx_ = 1;
     std::vector<Contestant> contestants_;
     judge::Judge judge_;
+    const bool reported_mode_ = args_.judge == "reported";
+    judge::ReportedRaces reported_{uint64_t(args_.tie_ns * 1000.0 + 0.5)};
     uint64_t rot_ = 0;
     Tob last_{};
     FILE* stats_f_ = nullptr;

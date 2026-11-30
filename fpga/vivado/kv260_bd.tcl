@@ -16,7 +16,7 @@
 set root [file normalize [file dirname [info script]]]
 set ip_repo [file normalize $root/../hls/quote_engine_prj/sol1/impl/ip]
 set probe_src [file normalize $root/../probe/latency_probe.v]
-set pl_mhz 300
+set pl_mhz 250   ;# Kria Ubuntu firmware: IOPLL = 1000 MHz, so PL0 can be 333, 250 or 200 MHz, not 300 (see error-log E9)
 set fifo_base 0xA0000000
 set probe_base 0xA0010000
 

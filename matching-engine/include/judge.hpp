@@ -131,4 +131,60 @@ private:
     uint32_t seq_ = 0;
 };
 
+// ---- self-reported engine-time race (exchange run --judge reported) --------------------------------------
+// Scores each market update on the time each contestant says its quote engine took, instead of on which
+// order arrived first: as if every contestant had the same cable, so the network drops out entirely.
+//   engine time = compute_cycles / clk_khz when the contestant has a cycle counter (FPGA: the probe counts
+//                 from the update entering the engine to the quote leaving it, exact to the cycle),
+//                 else compute_ns (CPU: measured around quote_core with the host clock)
+// Only Timing messages that passed the join (TimingStatus::OK: the contestant claims no more time than the
+// exchange saw) and that answer a market update (not a stale quote) are scored. Two engine times closer
+// than tie_ps are a tie (use the coarser clock's tick, e.g. 42 ns for a CPU contestant on macOS).
+inline uint64_t engine_ps(const proto::Timing& m) {
+    if (m.compute_cycles && m.clk_khz)
+        return (uint64_t(m.compute_cycles) * 1000000000ull + m.clk_khz / 2) / m.clk_khz;   // cycles / kHz in ps
+    return uint64_t(m.compute_ns) * 1000ull;
+}
+
+struct ReportedOutcome {
+    uint32_t other = 0;   // the contestant this one was compared with
+    int result = 0;       // +1 this contestant's engine was faster, -1 slower, 0 tie
+};
+
+class ReportedRaces {
+public:
+    static constexpr int PER_SEQ = 4;     // engine times remembered per update (later reporters are ignored)
+
+    explicit ReportedRaces(uint64_t tie_ps = 0) : tie_ps_(tie_ps), slots_(RING) {}
+
+    // Contestant `id` reported engine time `ps` for update `seq`. Compares it with every contestant that
+    // already reported for that update; writes one outcome per comparison and returns how many.
+    int add(uint32_t id, uint32_t seq, uint64_t ps, ReportedOutcome out[PER_SEQ]) {
+        if (id == 0 || seq == 0) return 0;
+        Slot& s = slots_[seq % RING];
+        if (s.seq != seq) s = Slot{seq};
+        for (int i = 0; i < s.n; ++i)
+            if (s.id[i] == id) return 0;                  // one report per contestant per update
+        int k = 0;
+        for (int i = 0; i < s.n; ++i) {
+            const uint64_t d = ps > s.ps[i] ? ps - s.ps[i] : s.ps[i] - ps;
+            out[k].other = s.id[i];
+            out[k].result = d <= tie_ps_ ? 0 : (ps < s.ps[i] ? 1 : -1);
+            ++k;
+        }
+        if (s.n < PER_SEQ) { s.id[s.n] = id; s.ps[s.n] = ps; ++s.n; }
+        return k;
+    }
+
+private:
+    struct Slot {
+        uint32_t seq = 0;
+        int n = 0;
+        uint32_t id[PER_SEQ] = {};
+        uint64_t ps[PER_SEQ] = {};
+    };
+    uint64_t tie_ps_;
+    std::vector<Slot> slots_;
+};
+
 }  // namespace judge

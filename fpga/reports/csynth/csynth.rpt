@@ -4,7 +4,7 @@
 == Synthesis Summary Report of 'quote_engine'
 ================================================================
 + General Information: 
-    * Date:           Sun Nov 29 19:44:25 2026
+    * Date:           Sun Nov 29 23:16:48 2026
     * Version:        2023.2 (Build 4023990 on Oct 11 2023)
     * Project:        quote_engine_prj
     * Solution:       sol1 (Vivado IP Flow Target)
@@ -19,7 +19,7 @@
     |     Modules    | Issue|      | Latency | Latency| Iteration|         | Trip |          |         |         |           |           |     |
     |     & Loops    | Type | Slack| (cycles)|  (ns)  |  Latency | Interval| Count| Pipelined|  BRAM   |   DSP   |     FF    |    LUT    | URAM|
     +----------------+------+------+---------+--------+----------+---------+------+----------+---------+---------+-----------+-----------+-----+
-    |+ quote_engine  |     -|  0.06|       10|  33.330|         -|        1|     -|       yes|  2 (~0%)|  8 (~0%)|  2469 (1%)|  1785 (1%)|    -|
+    |+ quote_engine  |     -|  0.06|       10|  33.330|         -|        1|     -|  yes(flp)|  2 (~0%)|  8 (~0%)|  2675 (1%)|  1667 (1%)|    -|
     +----------------+------+------+---------+--------+----------+---------+------+----------+---------+---------+-----------+-----------+-----+
 
 
@@ -114,9 +114,9 @@
 | interface    | mode=axis port=s_in                 | quote_engine.cpp:43 in quote_engine, s_in   |
 | interface    | mode=axis port=s_out                | quote_engine.cpp:44 in quote_engine, s_out  |
 | interface    | mode=ap_ctrl_none port=return       | quote_engine.cpp:45 in quote_engine, return |
-| pipeline     | II=1                                | quote_engine.cpp:46 in quote_engine         |
-| bind_storage | variable=lut type=ram_s2p impl=bram | quote_engine.cpp:50 in quote_engine, lut    |
-| dependence   | variable=lut type=inter false       | quote_engine.cpp:53 in quote_engine, lut    |
+| pipeline     | II=1 style=flp                      | quote_engine.cpp:49 in quote_engine         |
+| bind_storage | variable=lut type=ram_s2p impl=bram | quote_engine.cpp:53 in quote_engine, lut    |
+| dependence   | variable=lut type=inter false       | quote_engine.cpp:56 in quote_engine, lut    |
 +--------------+-------------------------------------+---------------------------------------------+
 
 

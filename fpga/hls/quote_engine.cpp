@@ -43,7 +43,10 @@ void quote_engine(hls::stream<pkt_in_t>& s_in, hls::stream<pkt_out_t>& s_out) {
 #pragma HLS INTERFACE mode=axis port=s_in
 #pragma HLS INTERFACE mode=axis port=s_out
 #pragma HLS INTERFACE mode=ap_ctrl_none port=return
-#pragma HLS PIPELINE II=1
+// style=flp (flushable): the default stall pipeline only advances when the next input arrives, so with
+// ap_ctrl_none each answer stayed inside the engine until ~8 more packets pushed it out (seen on the KV260:
+// a single packet never got its answer). flp drains in-flight packets when the input is empty.
+#pragma HLS PIPELINE II=1 style=flp
     // State lives in the engine: parameter registers and the CST skew LUT (one BRAM).
     static QuoteParams params = {0, 0, 0, 0};
     static int32_t lut[1 << (2 * QE_LUT_BITS)];
