@@ -450,6 +450,28 @@ histogram (cycles: packets): 11: 100000
   \item \textbf{Not fixed yet:} session B proposed a dependent-chain latency bench for the Mac.
 \end{itemize}
 
+\subsection*{E14. The board hung: the mailbox address was read with the legacy overlay loaded}
+\addcontentsline{toc}{subsection}{E14. Board hung: wrong overlay for the PS-PL path}
+\begin{itemize}
+  \item \textbf{Seen:} while checking that the legacy FIFO path still works, session B loaded \code{overlay_fifo/}, ran
+    \code{--pl-path fifo --selftest} (it passed: 100,000 updates, 0 mismatches, p50 1.3\us), then ran \code{board_contestant} once
+    with the new default \code{--pl-path mailbox}, on purpose, to check its error message. The board stopped answering ssh and ping and
+    needed a power cycle.
+  \item \textbf{Cause:} \code{MailboxTransport} first reads \code{STATUS} at \code{0xB000_0038} to look for \code{"MBOX"}. In the legacy
+    design \code{M_AXI_HPM1_FPD} is disabled. A load from that port never completes, so the A53 hangs on it and the SoC stops. Session B
+    had already avoided this in \code{load_overlay.py}, which reads the \code{.hwh} instead of probing that address, and then caused it
+    by hand. Reading the fabric before any bitstream has been loaded since boot hangs the board the same way, and the legacy program
+    already had that risk.
+  \item \textbf{Fix:} \code{load_overlay.py} writes \code{/run/kv260-overlay} (\code{path=mailbox|fifo}, \code{bit=...}). \code{/run} is
+    cleared at boot. \code{board_contestant --engine pl} reads it before its first fabric access and refuses, with a message, if nothing
+    has been loaded since boot or if the loaded design does not match \code{--pl-path}. \code{--no-overlay-check} overrides it.
+  \item \textbf{Also found:} PYNQ's \code{Overlay.ip_dict} still listed the legacy FIFO's IP after the mailbox overlay was loaded (it
+    caches overlay metadata), though the bitstream on the board was the new one (md5 matched, and the FIFO no longer answered). That is
+    why \code{load_overlay.py} parses the \code{.hwh} itself.
+  \item \textbf{After the power cycle:} re-run the Mac NAT commands if needed, then
+    \code{sudo python3 load_overlay.py overlay/quote_engine.bit} (the mailbox overlay).
+\end{itemize}
+
 \subsection*{Decision: \texttt{load\_overlay.py} sets the clock itself}
 \addcontentsline{toc}{subsection}{Decision: load\_overlay.py sets the clock}
 After E9, \code{load_overlay.py} reads \code{CLK_KHZ} from the cycle counter, asks PYNQ for that clock, and steps the request down if PYNQ
@@ -527,6 +549,55 @@ order arrived first. E12 showed arrival order measures the cable, not the engine
     Arrival: the handicapped one lost 180/180. Reported: 7 vs 10 wins, 154 ties. The handicap no longer decides anything.
 \end{itemize}
 
+\subsection*{Decision: fast PS$\leftrightarrow$PL mailbox (the FIFO path becomes legacy)}
+\addcontentsline{toc}{subsection}{Decision: fast PS-PL mailbox; FIFO path is legacy}
+\textbf{Why:} the stage split showed where the round trip goes: 109 cycles to write the packet in (9 AXI-Lite writes through the
+HPM0 interconnect, the AXI-Stream FIFO's store-and-forward and a 32$\to$256 bit width converter) and 211 cycles to read the answer
+out (5 uncached AXI-Lite reads, one after another, $\sim$42 cycles each). The engine is 11. Both ends are limited by how many separate
+bus transactions the ARM makes and by the IP in between, not by the fabric.
+
+\textbf{What (session B):}
+\begin{itemize}
+  \item New RTL \code{fpga/mailbox/axi_mailbox.v}: an AXI4 (full) 128-bit slave on \code{M_AXI_HPM1_FPD}, connected to the PS port
+    directly (no interconnect, no AXI-Stream FIFO IP, no width converters), at \code{0xB000_0000}.
+    \begin{itemize}
+      \item The ARM sends a packet with one 32-byte store (\code{STP q0, q1}); the beat that writes byte \code{0x1F} launches it to
+        the engine as one 256-bit stream beat.
+      \item The ARM polls with one 16-byte load (\code{LDR q}) at \code{0x20}. The engine's answer word~3 is always 0, so the
+        mailbox puts \code{\{valid, answers waiting\}} there. The read that sees the answer is the read that takes it (a full-width
+        read pops; narrower reads only peek).
+      \item \code{STATUS} at \code{0x30} has the magic \code{"MBOX"}, so software tells the two overlays apart.
+      \item Small FIFOs (16 packets in, 32 answers out) keep \code{--burst} working.
+      \item \textbf{Fallback, ACK mode} (\code{--mbox-ack}): reads never pop, and a posted write to \code{0x20} pops. It is there in case the
+        A53 splits a 16-byte load to Device memory into narrower reads on this port, which simulation cannot show.
+    \end{itemize}
+  \item Testbench \code{fpga/mailbox/tb_axi_mailbox.sv} (\code{make -C fpga/mailbox sim}): 307 packets, sent the three ways software
+    can (one 2-beat burst, two single beats, eight 32-bit writes), checked in order. It also covers polling, peeks, a 2-beat read,
+    bursts that fill the answer FIFO, random back-pressure on both engine links, ACK mode, and the STATUS counters. Lint clean.
+  \item \code{fpga/vivado/kv260_bd.tcl} is now the mailbox design (HPM1 at 128 bits, the probe still on HPM0 at \code{0xA001_0000},
+    250\,MHz, engine IP unchanged). The FIFO design is kept as \code{kv260_bd_fifo.tcl}, identical apart from its output folders
+    (\code{kv260_qe_fifo/}, \code{overlay_fifo/}, \code{reports/impl_fifo/}); build it with \code{run_vivado.sh bitstream-fifo}.
+    The FIFO overlay with the stage registers is saved as \code{output/logs/quote_engine_fifo_stages.\{bit,hwh\}} and
+    \code{fpga/vivado/overlay_fifo/}.
+  \item Board program: new \code{MailboxTransport}, plus \code{--pl-path mailbox|fifo} (default mailbox), \code{--mbox-base},
+    \code{--mbox-ack}. \code{AxisFifoTransport} stays as the legacy path. The stage pass runs on both paths. On the mailbox, ``ARM reads
+    the answer'' is about 0, because the polling read already carried it. \code{load_overlay.py} checks whichever overlay is loaded and
+    prints the matching \code{--pl-path}; its clock logic is unchanged.
+  \item \textbf{Result:} see Results: round trip p50 295\,ns against 1.3\us{} on the FIFO path, bit-exact on all 100,000 vectors, with
+    no ACK mode needed. The legacy FIFO path was rechecked on the board, after which E14 happened.
+\end{itemize}
+
+\textbf{Errors found on the way:}
+\begin{itemize}
+  \item \textbf{Mailbox read channel, a real bug, fixed before any build.} When a new read was accepted in the same cycle as the
+    previous read's last beat (\code{arready} is high once that beat is loaded), \code{rvalid} was not cleared, so the old answer was
+    presented again as the new read's data. Fix: clear \code{rvalid} on every handshake first, and let a new load override it. A
+    dedicated test issues both handshakes on the same edge; it fails on the old code and passes now.
+  \item \textbf{Testbench only, not the design:} the random mixed phase skipped a packet now and then. Verilator evaluates a
+    \code{case (\$urandom \% 3)} expression again for each case item, so sometimes no branch matched and nothing was sent. Fix: draw the
+    random number into a variable first. Also, every AXI helper now checks READY/VALID at the falling edge, as the probe's testbench does.
+\end{itemize}
+
 \subsection*{Non-errors worth recording}
 \addcontentsline{toc}{subsection}{Non-errors worth recording}
 \begin{itemize}
@@ -568,7 +639,18 @@ For comparison: Mac (M4 Max), C model in Docker & round trip p50 42\,ns, p99 85\
 \textbf{Fabric engine latency (cycle counter)} & \textbf{11 cycles, min = max for all 100,000 packets: 44.0\,ns, 0 jitter}, both single and
   in bursts of 16; per-message log agrees with \code{LAST_LAT} (0 disagreements) & \code{--latency-bench} (single and \code{--burst 16})\\
 \textbf{ARM $\leftrightarrow$ fabric round trip} & single: p50 1.27\us, p99 1.57\us, p99.9 1.72\us, max 56.0\us; burst 16: p50 1.08\us,
-  p99 1.09\us, max 4.73\us; in fabric cycles p50 343 (counter read pair of 62 cycles subtracted) & same\\
+  p99 1.09\us, max 4.73\us; in fabric cycles p50 343 (counter read pair of 62 cycles subtracted). \textit{Legacy FIFO path.} & same\\
+\textbf{Mailbox overlay build} & post-route WNS \textbf{$+0.456$\,ns at 249.997\,MHz}, first try; mailbox at \code{0xB000_0000} (4K),
+  probe at \code{0xA001_0000}; \code{AFI_FS} = \code{0xa00} (HPM0 and HPM1 both 128-bit) & \code{run_vivado.sh bitstream}\\
+\textbf{Mailbox self-test on the KV260} & 100,000 updates, \textbf{0 mismatches}, engine 11 cycles min = max; pop-on-read works (ACK mode
+  not needed) & \code{--selftest}\\
+\textbf{ARM $\leftrightarrow$ fabric round trip, mailbox} & self-test p50 \textbf{295\,ns} (FIFO 1.3\us), p99 351\,ns, p99.9 455\,ns;
+  bench single p50 415\,ns, p99 671\,ns, in fabric cycles p50 \textbf{127} (FIFO 343); burst 16: p50 \textbf{167\,ns} per message
+  (FIFO 1.08\us), p99 199\,ns, max 726\,ns; 0 not bit-exact & \code{--latency-bench}\\
+\textbf{Stage split, mailbox vs FIFO} (p50 cycles) & ARM$\to$fabric \textbf{65} (FIFO 109); engine 11 (11); fabric$\to$ARM sees it
+  \textbf{43}, now including the read that carries the answer (FIFO 48 + 211 to read it); last stage 34 = one counter-read round trip
+  (31), i.e.\ measurement overhead; total \textbf{155} (FIFO 375). The engine is now 7\% of the round trip (was 3\%). The rest is the
+  A53's uncached store and load across the PS-PL boundary, about 30--40 cycles each way. & \code{output/latency/kv260-mbox-stages.csv}\\
 ARM Cortex-A53 software, rerun with auto-upgrades off & 0 not bit-exact; p50 219\,ns, p99 360\,ns (was 415\,ns with the upgrade spinning),
   p99.9 490\,ns; \code{quote_core} 40.87\,ns & \code{--engine sw --latency-bench}\\
 Mac M4 Max software (older CSV, see E11) & p50 below one 42\,ns tick, p99 42\,ns, p99.9 83\,ns & \code{make -C fpga/board latency}\\
@@ -584,6 +666,15 @@ Summary table and plots & \code{fpga/reports/latency_table.md}; \code{output/lat
   \textbf{fabric vs ARM on the same board: fabric faster 214/214 (100\%)}; Mac vs fabric: Mac faster 138 (69.0\%), tie 59 (29.5\%),
   fabric faster 3 (1.5\%); Mac vs ARM: Mac 311/312. 0 invalid reports
   & \code{exchange run --judge reported}; \code{output/race-reported-check/}\\
+\textbf{Reported-time race, rerun on the mailbox bitstream} & Same setup (60\,s, \code{--tie-ns 42}), FPGA contestant on the default
+  \code{--pl-path mailbox}. Engine time: \textbf{FPGA 44\,ns min = max}; ARM software min 130, p50 203, p99 1,151, max 1,620\,ns; Mac p50 0,
+  p99 167\,ns. Head-to-head: \textbf{fabric vs ARM: fabric faster 215/215 (100\%)}; Mac vs fabric: Mac faster 155 (76.0\%), tie 40
+  (19.6\%), fabric faster 9 (4.4\%); Mac vs ARM: Mac 327/328. 1 invalid report each from Mac and FPGA, left out. The engine-time result
+  does not depend on the PS--PL path, as expected. What the mailbox changes is the board's in-process \code{quote()} call (\code{compute_ns}):
+  p50 \textbf{407\,ns} (FIFO $\sim$1.29\us), still slower than the same call in ARM software (p50 171\,ns), because the uncached
+  crossings to the fabric cost more than \code{quote_core} itself. The board's socket send dominates its total (out p50 53\us{} with
+  two contestants on the board's 4 cores)
+  & \code{exchange run --judge reported}; \code{output/race-reported-mailbox/}\\
 \bottomrule
 \end{longtable}
 
@@ -782,8 +873,9 @@ Generated, not committed: \code{output/logs/} (HLS and bitstream logs, run-4 tim
     $\sim$5\,GHz will probably still beat the fabric's 44\,ns on \code{quote_core}, which is about 20 integer operations. The fabric's
     claims are zero jitter and that it beats the A53 it shares a board with. A shorter HLS pipeline (latency target 3--5 cycles) is the
     lever if the fabric should win outright.
-  \item Session B is building a direct AXI mailbox on \code{HPM1_FPD} (\code{fpga/mailbox}) to shorten the 1.3\us{} ARM$\leftrightarrow$fabric
-    round trip; it keeps sending \code{compute_cycles}, so \code{--judge reported} works unchanged. \pending
+  \item \textbf{Done:} the direct AXI mailbox on \code{HPM1_FPD} (\code{fpga/mailbox}) cut the ARM$\leftrightarrow$fabric round trip from
+    1.3\us{} to 295\,ns p50 (Results). It keeps sending \code{compute_cycles}, so \code{--judge reported} works unchanged. Still to do:
+    rerun the CPU vs FPGA races on the mailbox overlay; after the E14 power cycle, reload the mailbox overlay.
   \item Before the demo: decide whether to keep passwordless sudo on the board, and re-run the Mac NAT commands after any reboot.
 \end{enumerate}
 
