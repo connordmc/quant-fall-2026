@@ -76,6 +76,8 @@ module tb_latency_probe;
     longint exp_count = 0, exp_sum = 0, exp_min = 64'hFFFFFFFF, exp_max = 0, exp_last = 0;
     longint exp_hist [0:32];
     reg [23:0] exp_last_seq = 0;
+    longint in_cnt [$];                  // the probe's counter at each input handshake (for LAST_TIN / LAST_TOUT)
+    longint exp_last_tin = 0, exp_last_tout = 0;
     longint exp_log_lat [$];             // every measured BOOK packet since the last clear, in order
     reg [23:0] exp_log_seq [$];
     always @(posedge clk) begin
@@ -83,18 +85,20 @@ module tb_latency_probe;
             in_ts.push_back(cyc);
             in_book.push_back(src_tdata[7:0] == 8'd0);
             in_seq.push_back(src_tdata[31:8]);
+            in_cnt.push_back(dut.counter);
         end
         if (sink_tvalid && sink_tready) begin
             automatic longint l = cyc - in_ts[0];
             if (in_book[0]) begin
                 exp_count++; exp_sum += l; exp_last = l; exp_last_seq = in_seq[0];
+                exp_last_tin = in_cnt[0] & 64'hFFFFFFFF; exp_last_tout = dut.counter & 64'hFFFFFFFF;
                 if (l < exp_min) exp_min = l;
                 if (l > exp_max) exp_max = l;
                 exp_hist[l >= 32 ? 32 : l]++;
                 exp_log_lat.push_back(l);
                 exp_log_seq.push_back(in_seq[0]);
             end
-            void'(in_ts.pop_front()); void'(in_book.pop_front()); void'(in_seq.pop_front());
+            void'(in_ts.pop_front()); void'(in_book.pop_front()); void'(in_seq.pop_front()); void'(in_cnt.pop_front());
         end
     end
 
@@ -142,6 +146,9 @@ module tb_latency_probe;
         axi_read(14'h14, v); expect_eq({tag, " COUNT"}, v, exp_count);
         axi_read(14'h0C, v); expect_eq({tag, " LAST_LAT"}, v, exp_last);
         axi_read(14'h10, v); expect_eq({tag, " LAST_SEQ"}, v, exp_last_seq);
+        axi_read(14'h30, v); expect_eq({tag, " LAST_TIN"}, v, exp_last_tin);
+        axi_read(14'h34, v); expect_eq({tag, " LAST_TOUT"}, v, exp_last_tout);
+        expect_eq({tag, " LAST_TOUT - LAST_TIN"}, (exp_last_tout - exp_last_tin) & 64'hFFFFFFFF, exp_last & 64'hFFFFFFFF);
         axi_read(14'h18, v); expect_eq({tag, " MIN"}, v, exp_min);
         axi_read(14'h1C, v); expect_eq({tag, " MAX"}, v, exp_max);
         axi_read(14'h20, v); expect_eq({tag, " SUM_LO"}, v, exp_sum & 32'hFFFFFFFF);
@@ -164,7 +171,7 @@ module tb_latency_probe;
     endtask
     task automatic clear_all();
         axi_write(14'h00, 32'h3);
-        exp_count = 0; exp_sum = 0; exp_min = 64'hFFFFFFFF; exp_max = 0; exp_last = 0; exp_last_seq = 0;
+        exp_count = 0; exp_sum = 0; exp_min = 64'hFFFFFFFF; exp_max = 0; exp_last = 0; exp_last_seq = 0; exp_last_tin = 0; exp_last_tout = 0;
         exp_log_lat.delete(); exp_log_seq.delete();
         for (integer b = 0; b <= 32; b++) exp_hist[b] = 0;
     endtask

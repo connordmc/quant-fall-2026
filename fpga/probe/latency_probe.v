@@ -18,6 +18,10 @@
 //   0x24 SUM_HI    R   [63:32]
 //   0x28 CLK_KHZ   R   build-time constant: the clock this runs on, in kHz
 //   0x2C LOG_COUNT R   BOOK packets logged since the last clear (keeps counting past the log size)
+//   0x30 LAST_TIN  R   counter[31:0] when the last BOOK packet entered the engine (input handshake)
+//   0x34 LAST_TOUT R   counter[31:0] when its answer left the engine (output handshake); LAST_TOUT - LAST_TIN = LAST_LAT.
+//                      With CNT_LO reads by the ARM before writing and after reading, this splits the whole
+//                      ARM -> fabric -> ARM round trip into stages on this one clock (board --latency-bench).
 //   0x80+4i HIST[i] R  i = 0..31: packets with latency i cycles; HIST[32] (0x100): 32 cycles or more
 //   0x2000+8n LOG[n]   per-message log, n = 0..LOG_N-1 (ring): packet k since the clear is at n = k mod LOG_N
 //                      word 0 (0x2000+8n) = seq (24 bits), word 1 (0x2004+8n) = latency in cycles
@@ -141,6 +145,7 @@ module latency_probe #(
     reg        clear_pulse;
     reg [31:0] last_lat, count, min_lat, max_lat;
     reg [23:0] last_seq;
+    reg [31:0] last_tin, last_tout;   // counter[31:0] at the last BOOK packet's input / output handshake
     reg [63:0] sum_lat;
     reg [31:0] hist [0:32];
     reg [31:0] log_count;
@@ -158,11 +163,13 @@ module latency_probe #(
     reg        s1_valid;
     reg [63:0] s1_lat64;
     reg [23:0] s1_seq;
+    reg [31:0] s1_tin, s1_tout;
     // stage 2: saturated 32-bit latency and the one-hot histogram bin
     reg        s2_valid;
     reg [31:0] s2_lat;
     reg [23:0] s2_seq;
     reg [32:0] s2_bin;
+    reg [31:0] s2_tin, s2_tout;
     always @(posedge aclk) begin
         if (!aresetn || clear_pulse) begin   // a clear also drops measurements still in flight
             s0_valid <= 1'b0;
@@ -176,9 +183,13 @@ module latency_probe #(
             s1_valid <= s0_valid;
             s1_lat64 <= s0_now - s0_ts;
             s1_seq   <= s0_seq;
+            s1_tin   <= s0_ts[31:0];
+            s1_tout  <= s0_now[31:0];
             s2_valid <= s1_valid;
             s2_lat   <= (s1_lat64[63:32] != 32'd0) ? 32'hFFFFFFFF : s1_lat64[31:0];
             s2_seq   <= s1_seq;
+            s2_tin   <= s1_tin;
+            s2_tout  <= s1_tout;
             for (i = 0; i < 32; i = i + 1) s2_bin[i] <= (s1_lat64[63:5] == 59'd0) && (s1_lat64[4:0] == i[4:0]);
             s2_bin[32] <= (s1_lat64[63:5] != 59'd0);
         end
@@ -189,6 +200,8 @@ module latency_probe #(
         if (!aresetn || clear_pulse) begin
             last_lat <= 0;
             last_seq <= 0;
+            last_tin <= 0;
+            last_tout <= 0;
             count    <= 0;
             min_lat  <= 32'hFFFFFFFF;
             max_lat  <= 0;
@@ -199,6 +212,8 @@ module latency_probe #(
             log_count <= log_count + 1'b1;
             last_lat <= s2_lat;
             last_seq <= s2_seq;
+            last_tin <= s2_tin;
+            last_tout <= s2_tout;
             count    <= count + 1'b1;
             if (s2_lat < min_lat) min_lat <= s2_lat;
             if (s2_lat > max_lat) max_lat <= s2_lat;
@@ -282,6 +297,8 @@ module latency_probe #(
                     12'd9:  s_axi_rdata <= sum_lat[63:32];
                     12'd10: s_axi_rdata <= CLK_KHZ;
                     12'd11: s_axi_rdata <= log_count;
+                    12'd12: s_axi_rdata <= last_tin;
+                    12'd13: s_axi_rdata <= last_tout;
                     default: s_axi_rdata <= (ra_q >= 12'd32 && ra_q <= 12'd64) ? hist[hidx[5:0]] : 32'd0;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin
