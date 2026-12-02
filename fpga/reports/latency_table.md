@@ -1,6 +1,6 @@
 # Per-message latency, no networking
 
-Golden INTC vectors straight into each engine (`board_contestant --latency-bench`). *Engine* = fabric-only cycles from the cycle counter; *round trip* = packet written -> answer read on the host clock (for the fabric this includes crossing between the ARM and the PL; for software it is the call itself, limited by the clock's resolution).
+Golden INTC vectors straight into each engine (`board_contestant --latency-bench`). An *engine* is an implementation of the quoting logic: `pl` = the `quote_engine` HLS block in the FPGA fabric, `sw` = the same `quote_core` function in C++ on a CPU. The *engine cycles*, *jitter* and *engine p50* columns are `pl` only: cycles from a book packet's AXI-Stream handshake into `quote_engine` to its answer's handshake out, counted by `latency_probe`. *Round trip* = packet written -> answer read on the host clock (for `pl` this includes the mailbox or FIFO and the ARM <-> PL crossing; for `sw` it is the call itself, limited by the clock's resolution).
 
 | engine | messages | bit_exact | burst | engine cycles min/p50/p99/max | engine jitter (max-min) | engine p50 | round trip p50 | round trip p99 | round trip p99.9 | round trip max |
 |---|---|---|---|---|---|---|---|---|---|---|
